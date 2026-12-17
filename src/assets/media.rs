@@ -131,7 +131,7 @@ pub(super) async fn derive(app: &App, original: &Path, info: &MediaInfo, cancel:
     let has_thumb = if info.kind == "audio" { false } else { ffmpeg(app, thumb_args, original, &thumb, cancel).await? };
     let proxy = original.with_extension("mp4");
     let has_proxy = if info.kind == "video" {
-        ffmpeg(app, &["-map", "0:v:0", "-map", "0:a?", "-vf", "scale='min(1280,iw)':-2", "-c:v", "libx264", "-preset", "veryfast", "-crf", "28", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"], original, &proxy, cancel).await?
+        ffmpeg(app, &["-map", "0:v:0", "-map", "0:a?", "-vf", "scale=480:480:force_original_aspect_ratio=decrease", "-c:v", "libx264", "-preset", "veryfast", "-crf", "28", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"], original, &proxy, cancel).await?
     } else { false };
     let wave = if info.has_audio { waveform(app, original, info.duration_ms, cancel).await? } else { Vec::new() };
     Ok((has_thumb, has_proxy, wave))
