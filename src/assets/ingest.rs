@@ -11,7 +11,8 @@ pub(super) const MAX_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 const MAX_NAME_CHARS: usize = 160;
 
 pub(super) fn clean_name(name: &str) -> Result<String> {
-    let leaf = name.replace('\\', "/").rsplit('/').next().unwrap_or("").trim();
+    let normalized = name.replace('\\', "/");
+    let leaf = normalized.rsplit('/').next().unwrap_or("").trim();
     if leaf.is_empty() || leaf.chars().count() > MAX_NAME_CHARS || leaf.chars().any(char::is_control) {
         return Err(Error::bad("文件名无效或超过 160 个字符"));
     }

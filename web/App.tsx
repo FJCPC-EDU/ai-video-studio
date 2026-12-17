@@ -208,7 +208,7 @@ export default function App() {
     </div>}
     <div className="workspace">
       {mode === 'edit' && project && <Editor project={project} assets={editorAssets} onChange={edit} onImport={() => input.current?.click()}
-        onLibrary={() => setMode('library')} notify={notify} onSelect={id => void selectAsset(editorAssets.find(a => a.id === id) ?? null)}/>
+        onLibrary={() => setMode('library')} notify={notify} onSelect={id => void selectAsset(editorAssets.find(a => a.id === id) ?? null)}/>} 
       {mode === 'edit' && !project && <section className="empty-project"><div className="brand-mark"><Plus/></div><h2>开始一个新工程</h2><p>工程、素材和任务会保存在本机。</p><button className="btn primary" onClick={() => void create()}>新建工程</button></section>}
       {mode === 'library' && <section className="library-page"><div className="page-heading"><div><small>MEDIA LIBRARY</small><h1>素材库 <span>{assetTotal}</span></h1></div><div className="row"><input className="search" placeholder="搜索名称或标签" aria-label="搜索素材" value={assetQuery} onChange={e => { setAssetOffset(0); setAssetQuery(e.target.value) }}/><button className="btn primary" onClick={() => input.current?.click()}><Upload/>导入素材</button></div></div>
         {!assets.length ? <div className="empty-state"><FolderOpen/><h2>还没有素材</h2><p>导入图片、视频或音频，开始创作。</p><button className="btn" onClick={() => input.current?.click()}><Upload/>选择文件</button></div> : <div className="library-grid">{assets.map(a => <button key={a.id} className="library-card" onClick={() => void selectAsset(a)} aria-label={`选择素材 ${a.name}`}>

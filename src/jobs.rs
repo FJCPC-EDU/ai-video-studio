@@ -181,8 +181,8 @@ async fn worker(app:App,slots:Arc<Semaphore>){
         let requested=app.db().and_then(|db|db.query_row("SELECT cancel_requested FROM jobs WHERE id=?",[&job_id],|r|r.get::<_,bool>(0)).map_err(Into::into)).unwrap_or(true);
         if requested {token.cancel();}
         let ctx=JobContext{app:app.clone(),id:job.id.clone(),cancel:token.clone()};
-        let task=tokio::spawn(async move {execute(ctx,job,snapshot).await});
-        let result=tokio::select! { _=token.cancelled()=>{task.abort();Err(Error::conflict("任务已取消"))}, r=task=>match r {Ok(v)=>v,Err(_)=>Err(Error::internal("任务执行异常中断"))} };
+        let mut task=tokio::spawn(async move {execute(ctx,job,snapshot).await});
+        let result=tokio::select! { _=token.cancelled()=>{task.abort();Err(Error::conflict("任务已取消"))}, r=&mut task=>match r {Ok(v)=>v,Err(_)=>Err(Error::internal("任务执行异常中断"))} };
         app.queue.active.lock().await.remove(&job_id);
         if let Ok(db)=app.db(){
             if token.is_cancelled() {let _=db.execute("UPDATE jobs SET status='cancelled',error='已取消',updated_at=? WHERE id=?",params![now(),job_id]);let _=db.execute("DELETE FROM job_assets WHERE job_id=?",[&job_id]);}
