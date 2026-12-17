@@ -1,0 +1,17 @@
+[package]
+name = "studio-desktop"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+studio = { path = "..", features = ["macos-keychain"] }
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4"] }
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]

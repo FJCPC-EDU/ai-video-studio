@@ -1,0 +1,63 @@
+name: CI
+on:
+  push:
+  pull_request:
+
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install --no-package-lock
+      - run: npm run build
+
+  backend-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg libsqlite3-dev pkg-config libssl-dev
+      - run: npm install --no-package-lock
+      - run: npx playwright-core install --with-deps chromium
+      - run: node --experimental-strip-types --test web/editor/edit.test.ts web/preview/frame.test.ts
+      - run: cargo test --all-targets
+      - run: npm run build
+      - run: cargo build --release
+      - name: End-to-end smoke
+        run: |
+          export STUDIO_TOKEN=ci-fixture-token STUDIO_BIND=127.0.0.1:8787 STUDIO_WEB=dist STUDIO_TOOLS=/usr/bin STUDIO_DATA="$RUNNER_TEMP/studio-data"
+          start_server() {
+            ./target/release/studio & server=$!
+            for attempt in $(seq 1 30); do curl -fsS http://127.0.0.1:8787/health >/dev/null && return 0 || sleep 1; done
+            return 1
+          }
+          stop_server() { kill "$server"; wait "$server" || true; }
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          start_server
+          node scripts/smoke.mjs fresh
+          stop_server
+          start_server
+          node scripts/smoke.mjs recover
+
+  desktop:
+    strategy:
+      matrix:
+        os: [ubuntu-22.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@stable
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev librsvg2-dev patchelf
+      - run: npm install --no-package-lock
+      - run: npm run build
+      - run: cargo check --manifest-path desktop/Cargo.toml

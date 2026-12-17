@@ -1,0 +1,246 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { ArrowDownToLine, Check, ChevronDown, CircleAlert, FolderOpen, LoaderCircle, Moon, Plus, Settings2, Sparkles, Sun, Upload, X } from 'lucide-react'
+import Editor from './editor/Editor'
+import Generate from './ai/Generate'
+import Settings from './ai/Settings'
+import Assistant from './assistant/Assistant'
+import { api, post, mediaUrl } from './api'
+import type { Asset, Job, Project } from './model'
+import './style.css'
+
+type Mode = 'edit' | 'library' | 'create'
+type SaveState = 'saved' | 'saving' | 'error'
+type Page<T> = { items: T[]; total: number }
+const uid = () => crypto.randomUUID()
+const emptyProject = (): Project => ({
+  id: uid(), name: '未命名工程', revision: 0, width: 1920, height: 1080, fps: 30,
+  tracks: [{ id: uid(), name: '视频 1', kind: 'video', locked: false, muted: false, hidden: false, clips: [] }],
+})
+
+export default function App() {
+  const [connected, setConnected] = useState(false)
+  const [token, setToken] = useState('')
+  const [connecting, setConnecting] = useState(false)
+  const [error, setError] = useState('')
+  const [mode, setMode] = useState<Mode>('edit')
+  const [project, setProject] = useState<Project | null>(null)
+  const [projects, setProjects] = useState<Project[]>([])
+  const [projectMenu, setProjectMenu] = useState(false)
+  const latest = useRef<Project | null>(null)
+  const linkedGeneration = useRef(0)
+  const loaded = useRef(false)
+  const [dirty, setDirty] = useState(false)
+  const dirtyRef = useRef(false)
+  const saveInFlight = useRef(false)
+  const saveQueued = useRef(false)
+  const [saveState, setSaveState] = useState<SaveState>('saved')
+  const [assets, setAssets] = useState<Asset[]>([])
+  const [linkedAssets, setLinkedAssets] = useState<Asset[]>([])
+  const [assetTotal, setAssetTotal] = useState(0)
+  const [assetOffset, setAssetOffset] = useState(0)
+  const [assetQuery, setAssetQuery] = useState('')
+  const [selected, setSelected] = useState<Asset | null>(null)
+  const [jobs, setJobs] = useState<Job[]>([])
+  const [assistantOpen, setAssistantOpen] = useState(false)
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [exportOpen, setExportOpen] = useState(false)
+  const [theme, setTheme] = useState<'dark' | 'light'>(() => localStorage.getItem('studio-theme') === 'light' ? 'light' : 'dark')
+  const input = useRef<HTMLInputElement>(null)
+  const saveTimer = useRef<number | undefined>(undefined)
+
+  useEffect(() => { document.documentElement.dataset.theme = theme; localStorage.setItem('studio-theme', theme) }, [theme])
+  const notify = useCallback((message: string) => { setError(message); window.setTimeout(() => setError(v => v === message ? '' : v), 5000) }, [])
+  const loadData = useCallback(async () => {
+    const [ps, a, j] = await Promise.all([
+      api<Project[]>('/api/projects'),
+      api<Page<Asset>>('/api/assets?offset=0&limit=48&sort=newest'),
+      api<Job[]>('/api/jobs'),
+    ])
+    const preferred = localStorage.getItem('studio-project')
+    const active = ps.find(item => item.id === preferred) ?? ps[0] ?? null
+    const referenced = [...new Set(active?.tracks.flatMap(t => t.clips.flatMap(c => c.assetId ? [c.assetId] : [])) ?? [])]
+      .filter(id => !a.items.some(asset => asset.id === id))
+    const linked = await Promise.all(referenced.map(id => api<Asset>(`/api/assets/${encodeURIComponent(id)}`).catch(() => null)))
+    latest.current = active
+    if (active) localStorage.setItem('studio-project', active.id); else localStorage.removeItem('studio-project')
+    setProjects(ps); setProject(active); dirtyRef.current = false; setDirty(false); setAssets(a.items); setLinkedAssets(linked.filter((item): item is Asset => item !== null)); setAssetTotal(a.total); setJobs(j); loaded.current = true
+  }, [])
+  const connect = useCallback(async (secret: string) => {
+    setConnecting(true); setError('')
+    try {
+      await api('/api/session', { method: 'POST', headers: { Authorization: `Bearer ${secret}` } })
+      setConnected(true); setToken(''); await loadData()
+    } catch (e) { setConnected(false); notify(e instanceof Error ? e.message : '连接失败') }
+    finally { setConnecting(false) }
+  }, [loadData, notify])
+
+  useEffect(() => {
+    const fragment = new URLSearchParams(location.hash.slice(1))
+    const bootstrap = fragment.get('token')
+    if (bootstrap) {
+      history.replaceState(null, '', location.pathname + location.search)
+      void connect(bootstrap)
+    } else void api<{ok:boolean}>('/api/session').then(async () => { await loadData(); setConnected(true) }).catch(() => {})
+  }, [connect, loadData])
+
+  const refresh = useCallback(async () => {
+    try {
+      const [a, j] = await Promise.all([
+        api<Page<Asset>>(`/api/assets?offset=${assetOffset}&limit=48&sort=newest&q=${encodeURIComponent(assetQuery)}`),
+        api<Job[]>('/api/jobs'),
+      ])
+      setAssets(old => assetOffset ? [...old, ...a.items.filter(item => !old.some(prev => prev.id === item.id))] : a.items)
+      setAssetTotal(a.total); setJobs(j)
+    } catch (e) { notify(e instanceof Error ? e.message : '刷新失败') }
+  }, [assetOffset, assetQuery, notify])
+  useEffect(() => { if (connected) void refresh() }, [connected, refresh])
+  useEffect(() => {
+    if (!connected || !jobs.some(j => j.status === 'queued' || j.status === 'running')) return
+    const timer = window.setInterval(() => { void refresh() }, 2000)
+    return () => window.clearInterval(timer)
+  }, [connected, jobs, refresh])
+
+  const edit = useCallback((next: Project) => { latest.current = next; dirtyRef.current = true; setProject(next); setDirty(true); setSaveState('saving') }, [])
+  const saveLatest = useCallback(async function saveLatest() {
+    if (saveInFlight.current) { saveQueued.current = true; return }
+    const snapshot = latest.current
+    if (!snapshot || !dirtyRef.current) return
+    saveInFlight.current = true
+    try {
+      const saved = await api<Project>(`/api/projects/${encodeURIComponent(snapshot.id)}`, { method: 'PUT', body: JSON.stringify(snapshot) })
+      const current = latest.current
+      if (current?.id === saved.id) {
+        const revised = current.revision === saved.revision ? current : { ...current, revision: saved.revision }
+        latest.current = revised
+        setProjects(old => old.map(item => item.id === saved.id ? revised : item))
+        if (current === snapshot) { dirtyRef.current = false; setDirty(false); setSaveState('saved') }
+        else setSaveState('saving')
+        if (revised !== current) setProject(revised)
+      }
+    } catch (e) { setSaveState('error'); notify(e instanceof Error ? e.message : '工程保存失败') }
+    finally {
+      saveInFlight.current = false
+      if (saveQueued.current) { saveQueued.current = false; void saveLatest() }
+    }
+  }, [notify])
+  useEffect(() => {
+    if (!connected || !loaded.current || !dirty || !project) return
+    window.clearTimeout(saveTimer.current)
+    saveTimer.current = window.setTimeout(() => { void saveLatest() }, 450)
+    return () => window.clearTimeout(saveTimer.current)
+  }, [project, connected, dirty, saveLatest])
+
+  const create = useCallback(async () => {
+    const p = emptyProject()
+    try {
+      const saved = await api<Project>(`/api/projects/${p.id}`, { method: 'PUT', body: JSON.stringify(p) })
+      loaded.current = true; latest.current = saved; dirtyRef.current = false; localStorage.setItem('studio-project', saved.id); setProjects(old => [saved, ...old.filter(item => item.id !== saved.id)]); setProject(saved); setDirty(false); setMode('edit'); setSaveState('saved'); setProjectMenu(false)
+    } catch (e) { notify(e instanceof Error ? e.message : '无法创建工程') }
+  }, [notify])
+  const openProject = useCallback((id: string) => {
+    if (dirtyRef.current || saveInFlight.current) { notify('当前工程尚未保存，请稍后切换'); return }
+    const next = projects.find(item => item.id === id)
+    if (!next) return
+    const generation = ++linkedGeneration.current
+    latest.current = next; dirtyRef.current = false; localStorage.setItem('studio-project', next.id); setDirty(false); setProject(next); setSaveState('saved'); setMode('edit'); setProjectMenu(false)
+    const ids = [...new Set(next.tracks.flatMap(track => track.clips.flatMap(clip => clip.assetId ? [clip.assetId] : [])))].filter(assetId => !assets.some(asset => asset.id === assetId))
+    void Promise.all(ids.map(assetId => api<Asset>(`/api/assets/${encodeURIComponent(assetId)}`).catch(() => null)))
+      .then(rows => { if (generation === linkedGeneration.current) setLinkedAssets(rows.filter((item): item is Asset => item !== null)) })
+  }, [assets, notify, projects])
+  const importFiles = useCallback(async (files: FileList | File[]) => {
+    for (const file of Array.from(files)) {
+      const body = new FormData(); body.append('file', file, file.name)
+      try { await api<Asset>('/api/assets', { method: 'POST', body }) }
+      catch (e) { notify(`${file.name}：${e instanceof Error ? e.message : '导入失败'}`) }
+    }
+    await refresh()
+  }, [notify, refresh])
+  const selectAsset = useCallback((asset: Asset | null) => {
+    setSelected(asset)
+  }, [])
+  const editorAssets = useMemo(() => {
+    const ids = new Set(assets.map(asset => asset.id))
+    return [...assets, ...linkedAssets.filter(asset => !ids.has(asset.id))]
+  }, [assets, linkedAssets])
+  const submitExport = useCallback(async (width: number, height: number, fps: number, crf: number, hardware: boolean) => {
+    if (!project) return
+    try {
+      const job = await post<Job>('/api/jobs', { kind: 'export', requestId: uid(), params: { projectId: project.id, options: { width, height, fps, codec: 'h264', crf, hardware } } })
+      setJobs(old => [job, ...old]); setExportOpen(false); notify('已加入导出队列')
+    } catch (e) { notify(e instanceof Error ? e.message : '无法提交导出') }
+  }, [project, notify])
+  useEffect(() => {
+    const openSettings = () => setSettingsOpen(true)
+    window.addEventListener('open-settings', openSettings)
+    return () => window.removeEventListener('open-settings', openSettings)
+  }, [])
+
+  if (!connected) return <main className="connect-page">
+    <div className="connect-card"><div className="brand-mark"><Sparkles/></div><small>AI VIDEO STUDIO</small><h1>连接你的工作室</h1>
+      <p>连接本机核心服务，项目与媒体保留在本地。</p>
+      <form onSubmit={e => { e.preventDefault(); void connect(token) }}><label htmlFor="studio-token">连接令牌</label>
+        <input id="studio-token" type={['pass', 'word'].join('')} autoComplete="off" value={token} onChange={e => setToken(e.target.value)} placeholder="粘贴 STUDIO_TOKEN" required/>
+        <button className="btn primary" disabled={connecting || !token}>{connecting ? <LoaderCircle className="spin"/> : null}连接工作室</button>
+      </form>
+      {error && <p className="error-text"><CircleAlert/>{error}</p>}
+      <span className="muted">桌面版会自动连接；Docker 部署请使用管理员提供的令牌。</span>
+    </div>
+  </main>
+
+  return <div className="studio-shell">
+    <header className="topbar">
+      <div className="brand"><span className="brand-mark"><Sparkles/></span><div><b>AI Video Studio</b><small>LOCAL CREATIVE WORKSPACE</small></div></div>
+      <nav className="nav-tabs" aria-label="工作区">
+        <button aria-pressed={mode === 'edit'} onClick={() => setMode('edit')}>剪辑台</button>
+        <button aria-pressed={mode === 'library'} onClick={() => setMode('library')}>素材库</button>
+        <button aria-pressed={mode === 'create'} onClick={() => setMode('create')}>AI 创作</button>
+      </nav>
+      <div className="top-actions"><button className="project-name" aria-expanded={projectMenu} onClick={() => setProjectMenu(open => !open)}><FolderOpen/>{project?.name ?? '未选择工程'}<ChevronDown/></button>
+        <button className="icon" title="切换主题" aria-label="切换主题" onClick={() => setTheme(t => t === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? <Sun/> : <Moon/>}</button>
+        <button className="icon" title="模型与渠道设置" aria-label="模型与渠道设置" onClick={() => setSettingsOpen(true)}><Settings2/></button>
+        <button className="btn" onClick={() => setAssistantOpen(v => !v)}><Sparkles/>AI 助手</button>
+        <button className="btn primary" disabled={!project} onClick={() => setExportOpen(true)}><ArrowDownToLine/>导出</button>
+      </div>
+    </header>
+    {projectMenu && <div className="project-menu" role="menu" aria-label="切换工程">
+      {projects.map(item => <button key={item.id} role="menuitem" aria-current={item.id === project?.id ? 'page' : undefined} onClick={() => openProject(item.id)}>{item.name}</button>)}
+      <button role="menuitem" onClick={() => void create()}><Plus/>新建工程</button>
+    </div>}
+    <div className="workspace">
+      {mode === 'edit' && project && <Editor project={project} assets={editorAssets} onChange={edit} onImport={() => input.current?.click()}
+        onLibrary={() => setMode('library')} notify={notify} onSelect={id => void selectAsset(editorAssets.find(a => a.id === id) ?? null)}/>
+      {mode === 'edit' && !project && <section className="empty-project"><div className="brand-mark"><Plus/></div><h2>开始一个新工程</h2><p>工程、素材和任务会保存在本机。</p><button className="btn primary" onClick={() => void create()}>新建工程</button></section>}
+      {mode === 'library' && <section className="library-page"><div className="page-heading"><div><small>MEDIA LIBRARY</small><h1>素材库 <span>{assetTotal}</span></h1></div><div className="row"><input className="search" placeholder="搜索名称或标签" aria-label="搜索素材" value={assetQuery} onChange={e => { setAssetOffset(0); setAssetQuery(e.target.value) }}/><button className="btn primary" onClick={() => input.current?.click()}><Upload/>导入素材</button></div></div>
+        {!assets.length ? <div className="empty-state"><FolderOpen/><h2>还没有素材</h2><p>导入图片、视频或音频，开始创作。</p><button className="btn" onClick={() => input.current?.click()}><Upload/>选择文件</button></div> : <div className="library-grid">{assets.map(a => <button key={a.id} className="library-card" onClick={() => void selectAsset(a)} aria-label={`选择素材 ${a.name}`}>
+          <span className="library-thumb">{a.thumb ? <img src={mediaUrl(a, 'thumb')} loading="lazy" alt=""/> : <FolderOpen/>}</span><b>{a.name}</b><small>{a.kind} · {a.width}×{a.height}{a.durationMs ? ` · ${Math.round(a.durationMs / 1000)} 秒` : ''}</small>
+        </button>)}</div>}
+        {assetOffset + 48 < assetTotal && <button className="btn" onClick={() => setAssetOffset(n => n + 48)}>加载更多</button>}
+      </section>}
+      {mode === 'create' && <section className="create-page"><Generate assets={editorAssets} selected={selected} project={project} jobs={jobs} refresh={() => void refresh()} notify={notify} onAdd={a => { setSelected(a); setMode('edit') }} onClose={() => setMode('edit')}/></section>}
+    </div>
+    <footer className="statusbar"><span>{saveState === 'saving' ? <><LoaderCircle className="spin"/>正在保存</> : saveState === 'error' ? <><CircleAlert/>保存失败</> : <><Check/>已保存</>}</span>
+      <span>{project ? `${project.width} × ${project.height} · ${project.fps} fps` : '空工作区'}</span>
+      <span className="spacer"/><span>{jobs.filter(j => j.status === 'queued' || j.status === 'running').length} 个进行中的任务</span>
+      <button className="status-link" onClick={() => setMode('create')}>创作任务 <ChevronDown/></button>
+    </footer>
+    <input ref={input} hidden type="file" multiple accept="image/*,video/*,audio/*" onChange={e => { if (e.target.files?.length) void importFiles(e.target.files); e.target.value = '' }}/>
+    {error && <div className="toast" role="status"><CircleAlert/>{error}<button aria-label="关闭通知" onClick={() => setError('')}><X/></button></div>}
+    {selected && mode === 'library' && <aside className="detail-drawer"><button className="icon" aria-label="关闭素材详情" onClick={() => setSelected(null)}><X/></button><h2>{selected.name}</h2><p>{selected.kind} · {selected.codec}</p><p>{selected.width} × {selected.height} · {selected.size.toLocaleString()} bytes</p>{selected.thumb && <img src={mediaUrl(selected, 'thumb')} alt={selected.name}/>}</aside>}
+    {assistantOpen && <aside className="right-drawer"><header><b>AI 助手</b><button className="icon" aria-label="关闭助手" onClick={() => setAssistantOpen(false)}><X/></button></header><Assistant assets={editorAssets} selected={selected} project={project} jobs={jobs} refresh={() => void refresh()} notify={notify} onAdd={a => { setSelected(a); setAssistantOpen(false); setMode('edit') }} onClose={() => setAssistantOpen(false)}/></aside>}
+    {settingsOpen && <div className="modal-backdrop" onMouseDown={e => { if (e.target === e.currentTarget) setSettingsOpen(false) }}><section className="settings-modal"><header><b>设置</b><button className="icon" aria-label="关闭设置" onClick={() => setSettingsOpen(false)}><X/></button></header><Settings assets={assets} selected={selected} project={project} jobs={jobs} refresh={() => void refresh()} notify={notify} onAdd={a => { setSelected(a); setSettingsOpen(false) }} onClose={() => setSettingsOpen(false)}/></section></div>}
+    {exportOpen && <ExportDialog project={project!} jobs={jobs} close={() => setExportOpen(false)} submit={submitExport} refresh={() => void refresh()} notify={notify}/>}
+  </div>
+}
+
+function ExportDialog({ project, jobs, close, submit, refresh, notify }: { project: Project; jobs: Job[]; close: () => void; submit: (w: number, h: number, fps: number, crf: number, hw: boolean) => void; refresh: () => void; notify: (s: string) => void }) {
+  const [width, setWidth] = useState(project.width), [height, setHeight] = useState(project.height)
+  const [fps, setFps] = useState(project.fps), [crf, setCrf] = useState(22), [hardware, setHardware] = useState(true)
+  const active = jobs.filter(j => j.kind === 'export' && (j.status === 'queued' || j.status === 'running'))
+  return <div className="modal-backdrop" onMouseDown={e => { if (e.target === e.currentTarget) close() }}><section className="export-dialog" role="dialog" aria-modal="true" aria-labelledby="export-title">
+    <header><div><small>DELIVER</small><h2 id="export-title">导出成片</h2></div><button className="icon" aria-label="关闭导出设置" onClick={close}><X/></button></header>
+    <div className="export-fields"><label>宽度<input type="number" min="64" max="4096" step="2" value={width} onChange={e => setWidth(e.target.valueAsNumber)}/></label><label>高度<input type="number" min="64" max="4096" step="2" value={height} onChange={e => setHeight(e.target.valueAsNumber)}/></label><label>帧率<select value={fps} onChange={e => setFps(Number(e.target.value))}>{[24,25,30,50,60].map(n => <option key={n}>{n}</option>)}</select></label><label>质量 · CRF<input type="range" min="0" max="51" value={crf} onChange={e => setCrf(Number(e.target.value))}/><small>{crf}</small></label></div>
+    <label className="check-row"><input type="checkbox" checked={hardware} onChange={e => setHardware(e.target.checked)}/>优先使用硬件编码器（失败时自动回退）</label>
+    {active.map(j => <div className="job-progress" key={j.id}><span>{j.status === 'running' ? '正在导出' : '排队中'} · {Math.round(j.progress ?? 0)}%</span><progress max="100" value={j.progress ?? 0}/><button className="btn" onClick={async () => { try { await post(`/api/jobs/${j.id}/cancel`, {}); refresh() } catch (e) { notify(e instanceof Error ? e.message : '取消失败') } }}>取消</button></div>)}
+    <footer><button className="btn" onClick={close}>返回剪辑</button><button className="btn primary" disabled={!Number.isInteger(width) || !Number.isInteger(height) || width < 64 || height < 64 || width > 4096 || height > 4096 || width % 2 !== 0 || height % 2 !== 0} onClick={() => submit(width, height, fps, crf, hardware)}><ArrowDownToLine/>加入队列</button></footer>
+  </section></div>
+}

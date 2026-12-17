@@ -1,0 +1,165 @@
+// Run against a newly created CI volume. No access to the database or server filesystem.
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { createWriteStream, openAsBlob } from 'node:fs'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { pipeline } from 'node:stream/promises'
+import { setTimeout as delay } from 'node:timers/promises'
+import { chromium } from 'playwright-core'
+
+const base = 'http://127.0.0.1:8787'
+const token = process.env.STUDIO_TOKEN
+assert.ok(token)
+const auth = { Authorization: `Bearer ${token}` }
+async function request(path, init = {}) {
+  const response = await fetch(base + '/api' + path, {
+    signal: AbortSignal.timeout(120_000), ...init, headers: { ...auth, ...init.headers },
+  })
+  assert.ok(response.ok, `${path}: HTTP ${response.status}`)
+  return response
+}
+async function get(path) { return (await request(path)).json() }
+async function save(method, path, body) {
+  return (await request(path, {
+    method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  })).json()
+}
+
+async function empty() {
+  assert.equal((await get('/assets')).total, 0)
+  for (const path of ['/projects', '/jobs', '/assistant/history']) assert.deepEqual(await get(path), [], path)
+}
+
+async function firstLaunch() {
+  assert.equal((await fetch(`${base}/api/projects`)).status, 401)
+  await empty()
+  const browser = await chromium.launch()
+  const errors = []
+  try {
+    const page = await browser.newPage()
+    page.on('pageerror', error => errors.push(error.message))
+    await page.goto(base)
+    await page.getByRole('button', { name: '连接工作室', exact: true }).waitFor()
+    // A fresh browser context simulates the desktop WebView receiving the fragment.
+    const desktop = await browser.newPage()
+    desktop.on('pageerror', error => errors.push(error.message))
+    const reads = ['session', 'projects', 'assets'].map(path => desktop.waitForResponse(response =>
+      new URL(response.url()).pathname === `/api/${path}` && response.ok()))
+    await desktop.goto(`${base}/#token=${encodeURIComponent(token)}`)
+    await Promise.all(reads)
+    assert.ok(!desktop.url().includes(token), 'session fragment should be cleared')
+    for (const name of ['素材库', 'AI 创作', '剪辑台']) {
+      await desktop.getByRole('button', { name, exact: true }).first().click()
+    }
+    await desktop.reload()
+    await desktop.getByRole('button', { name: '剪辑台', exact: true }).first().waitFor()
+    await empty()
+    assert.deepEqual(errors, [])
+  } finally { await browser.close() }
+}
+
+const ff = (tool, ...args) => execFileSync(tool, ['-v', 'error', ...args], { timeout: 60_000 })
+async function download(path, output) {
+  await pipeline((await request(path)).body, createWriteStream(output))
+  return JSON.parse(ff('ffprobe', '-show_streams', '-of', 'json', output)).streams
+}
+
+async function importAndSave(dir) {
+  const sample = join(dir, 'source.mp4')
+  ff('ffmpeg', '-f', 'lavfi', '-i', 'color=red:size=960x540:rate=30', '-f', 'lavfi', '-i',
+    'sine=frequency=440:sample_rate=48000', '-t', '2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', sample)
+  const body = new FormData()
+  body.append('file', await openAsBlob(sample, { type: 'video/mp4' }), 'source.mp4')
+  const asset = await (await request('/assets', { method: 'POST', body })).json()
+  assert.equal(asset.kind, 'video')
+  assert.ok(asset.hasAudio && asset.thumb && asset.proxy)
+  const proxy = await download(`/assets/${asset.id}/proxy`, join(dir, 'proxy.mp4'))
+  const video = proxy.find(s => s.codec_type === 'video')
+  assert.ok(video.height > 0 && video.height <= 480)
+  const partial = await request(`/assets/${asset.id}/file`, { headers: { Range: 'bytes=0-15' } })
+  assert.equal(partial.status, 206)
+  assert.equal((await partial.arrayBuffer()).byteLength, 16)
+
+  const clip = {
+    id: randomUUID(), assetId: asset.id, inMs: 500, startMs: 500, durationMs: 1000,
+    speed: 1, volume: 1, opacity: 1, scale: 1, x: 0, y: 0, rotation: 0, fadeInMs: 0,
+    fadeOutMs: 0, brightness: 0, contrast: 0, saturation: 0, temperature: 0,
+  }
+  const project = {
+    id: randomUUID(), name: '剪辑恢复检查', revision: 0, width: 1920, height: 1080, fps: 30,
+    tracks: [{ id: randomUUID(), name: '视频', kind: 'video', locked: false, muted: false, hidden: false, clips: [clip] }],
+  }
+  const saved = await save('PUT', `/projects/${project.id}`, project)
+  assert.equal(saved.revision, 0)
+  assert.equal(saved.tracks[0].clips[0].assetId, asset.id)
+}
+
+async function projectSwitcher() {
+  const source = (await get('/projects')).find(project => project.name === '剪辑恢复检查')
+  assert.ok(source)
+  const id = randomUUID()
+  await save('PUT', `/projects/${id}`, { ...source, id, name: '工程切换检查', revision: 0,
+    tracks: [{ ...source.tracks[0], id: randomUUID(), clips: [] }] })
+  const browser = await chromium.launch()
+  const errors = []
+  try {
+    const page = await browser.newPage()
+    page.on('pageerror', error => errors.push(error.message))
+    const loaded = page.waitForResponse(response => new URL(response.url()).pathname === '/api/projects' && response.ok())
+    await page.goto(`${base}/#token=${encodeURIComponent(token)}`)
+    await loaded
+    await page.locator('.project-name').click()
+    await page.getByRole('menuitem', { name: '剪辑恢复检查' }).click()
+    await page.getByRole('button', { name: '剪辑恢复检查' }).waitFor()
+    const restored = page.waitForResponse(response => new URL(response.url()).pathname === '/api/projects' && response.ok())
+    await page.reload()
+    await restored
+    await page.getByRole('button', { name: '剪辑恢复检查' }).waitFor()
+    assert.deepEqual(errors, [])
+  } finally { await browser.close() }
+}
+
+async function recoverAndExport(dir) {
+  const projects = await get('/projects')
+  assert.equal(projects.length, 2)
+  const project = projects.find(item => item.name === '剪辑恢复检查')
+  assert.ok(project)
+  const clip = project.tracks[0].clips[0]
+  assert.equal(clip.inMs, 500)
+  assert.equal(clip.assetId, (await get('/assets')).items[0].id)
+  const options = { width: 1920, height: 1080, fps: 30, codec: 'h264', crf: 22, hardware: false }
+  let job = await save('POST', '/jobs', { kind: 'export', requestId: randomUUID(), params: { projectId: project.id, options } })
+  const deadline = Date.now() + 120_000
+  while (['queued', 'running'].includes(job.status) && Date.now() < deadline) {
+    await delay(500)
+    job = await get(`/jobs/${job.id}`)
+  }
+  assert.equal(job.status, 'succeeded', job.error || job.status)
+  const id = job.result.assetIds[0]
+  assert.equal((await get(`/assets/${id}`)).source, 'export')
+  const output = join(dir, 'final.mp4')
+  const streams = await download(`/assets/${id}/file`, output)
+  const video = streams.find(s => s.codec_type === 'video')
+  assert.deepEqual([video.width, video.height, video.codec_name], [1920, 1080, 'h264'])
+  assert.ok(Math.abs(Number(video.duration) - 1.5) < 0.05)
+  assert.ok(streams.some(s => s.codec_name === 'aac'))
+  const pixel = at => ff('ffmpeg', '-ss', at, '-i', output, '-frames:v', '1', '-vf', 'scale=1:1', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-')
+  const gap = pixel('0.2')
+  const [r, g, b] = pixel('0.9')
+  assert.ok(gap.length === 3 && Math.max(...gap) < 15, 'black timeline gap')
+  assert.ok(r > 220 && g < 25 && b < 25, 'red source frames in the exported clip')
+}
+
+const dir = await mkdtemp(join(tmpdir(), 'studio-ci-'))
+try {
+  if (process.argv[2] === 'recover') await recoverAndExport(dir)
+  else {
+    assert.equal(process.argv[2], 'fresh')
+    await firstLaunch()
+    await importAndSave(dir)
+    await projectSwitcher()
+  }
+} finally { await rm(dir, { recursive: true, force: true }) }

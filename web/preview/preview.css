@@ -1,0 +1,29 @@
+.pv-root { width:100%; height:100%; min-width:0; min-height:0; display:flex; flex-direction:column; container-type:size; background:var(--bg); color:var(--text); font-size:12px; overflow:hidden }
+.pv-head,.pv-foot,.pv-transport,.pv-actions,.pv-time,.pv-option { display:flex; align-items:center; gap:9px; white-space:nowrap }
+.pv-head,.pv-foot { flex:none; padding:0 clamp(5px,2cqw,18px); color:var(--muted) }
+.pv-head { height:clamp(30px,8.5cqh,47px) }
+.pv-head b { font-size:13px; color:var(--text) }
+.pv-head small { padding:3px 7px; border-radius:5px; background:var(--raised); font-size:10px }
+.pv-head .pv-option { margin-left:auto }
+.pv-root i { width:1px; height:17px; background:var(--line) }
+.pv-root button,.pv-option { display:inline-flex; align-items:center; justify-content:center; color:inherit; background:transparent; border:0; padding:4px; min-width:28px; height:28px; border-radius:6px; cursor:pointer }
+.pv-root button:hover:not(:disabled),.pv-option:hover { color:var(--text); background:var(--raised) }
+.pv-root button[aria-pressed=true] { background:var(--soft); color:var(--accent) }
+.pv-root svg { width:16px; height:16px; stroke-width:1.7 }
+.pv-option { position:relative; gap:4px }
+.pv-option svg { width:12px }
+.pv-option select { position:absolute; inset:0; width:100%; opacity:0; cursor:pointer }
+.pv-option:focus-within { outline:2px solid var(--accent) }
+.pv-screen { flex:1; min-height:0; margin:0 clamp(5px,2cqw,18px); position:relative; overflow:hidden; display:grid; place-items:center; background:#08090b; border-radius:9px; color:#d4d5de }
+.pv-screen canvas { position:absolute; inset:0; width:100%; height:100%; object-fit:contain }
+.pv-note,.pv-tag { position:relative; border-radius:7px; background:#18191eda; padding:7px 12px; max-width:90%; overflow-wrap:anywhere }
+.pv-note button { margin-left:8px; background:#ffffff1a; padding-inline:10px }
+.pv-tag { position:absolute; top:10px; left:10px; font-size:11px }
+.pv-foot { display:grid; grid-template-columns:1fr auto 1fr; height:clamp(34px,10.5cqh,58px) }
+.pv-time { font:11px ui-monospace,Consolas,monospace; font-variant-numeric:tabular-nums }
+.pv-time b { font-size:13px; color:var(--ed-hi,var(--accent)) }
+.pv-transport { color:var(--text); gap:12px }
+.pv-play svg { width:21px; height:21px; fill:currentColor }
+.pv-actions { justify-self:end; gap:6px; color:var(--text) }
+@container (max-width:560px) { .pv-time span,.pv-head span,.pv-root i { display:none } .pv-transport,.pv-actions,.pv-foot { gap:2px } .pv-time b { font-size:11px } }
+@container (max-width:365px) { .pv-time { display:none } .pv-foot { display:flex; justify-content:space-between } .pv-root button { min-width:24px } }

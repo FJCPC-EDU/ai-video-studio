@@ -1,0 +1,14 @@
+services:
+  studio:
+    build: .
+    ports:
+      - "8787:8787"
+    environment:
+      STUDIO_BIND: 0.0.0.0:8787
+      STUDIO_TOKEN: ${STUDIO_TOKEN:?set STUDIO_TOKEN}
+    volumes:
+      - studio-data:/data
+    restart: unless-stopped
+
+volumes:
+  studio-data:
