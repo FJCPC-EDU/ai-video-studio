@@ -99,6 +99,7 @@ fn command(
     plan: &graph::Plan,
     options: &Options,
     encoder: &str,
+    filter_option: &str,
 ) -> Result<Command> {
     let mut cmd = if binary.components().count() > 1 {
         Command::new(std::path::absolute(binary)?)
@@ -113,7 +114,7 @@ fn command(
         .args(["-nostdin", "-y", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1"])
         .args(["-filter_complex_threads", "2"])
         .args(&plan.inputs)
-        .args(["-filter_complex_script", "timeline.ffscript", "-map", "[video]", "-map", "[audio]"])
+        .args([filter_option, "timeline.ffscript", "-map", "[video]", "-map", "[audio]"])
         .arg("-t").arg(graph::seconds(plan.duration_ms));
     options.encode(&mut cmd, encoder);
     #[cfg(windows)]
@@ -154,12 +155,23 @@ pub async fn run(ctx: JobContext, project: Project, options: Value) -> Result<Va
         Ok((assets::get(&ctx.app, id)?, assets::path(&ctx.app, id)?))
     })?;
     let mut failures = Vec::new();
+    // FFmpeg 9 removed -filter_complex_script. Older builds lack file-valued options.
+    let mut filter_option = "-/filter_complex";
     for encoder in options.encoders() {
-        let cmd = command(&ctx.app.ffmpeg, dir, &plan, &options, &encoder)?;
-        let failure = tokio::select! {
-            biased;
-            _ = ctx.cancel.cancelled() => return Err(Error::conflict("导出已取消")),
-            result = attempt(&ctx, cmd, plan.duration_ms, &encoder) => result?,
+        let failure = loop {
+            let cmd = command(&ctx.app.ffmpeg, dir, &plan, &options, &encoder, filter_option)?;
+            let failure = tokio::select! {
+                biased;
+                _ = ctx.cancel.cancelled() => return Err(Error::conflict("导出已取消")),
+                result = attempt(&ctx, cmd, plan.duration_ms, &encoder) => result?,
+            };
+            if filter_option == "-/filter_complex" && failure.as_deref().is_some_and(|log| {
+                log.contains("Unrecognized option '/filter_complex'")
+            }) {
+                filter_option = "-filter_complex_script";
+                continue;
+            }
+            break failure;
         };
         if let Some(message) = failure {
             failures.push(message);

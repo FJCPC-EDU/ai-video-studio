@@ -108,8 +108,12 @@ async fn real_export_checks_pixels_and_sound() {
     video.fade_in_ms = 100;
     video.fade_out_ms = 100;
     let plan = plan(dir, &p);
-    let mut cmd = command(Path::new("ffmpeg"), dir, &plan, &Options::parse(options()).unwrap(), "libx264").unwrap();
-    let out = tokio::time::timeout(Duration::from_secs(30), cmd.output()).await.unwrap().unwrap();
+    let options = Options::parse(options()).unwrap();
+    let render = |flag| command(Path::new("ffmpeg"), dir, &plan, &options, "libx264", flag).unwrap();
+    let mut out = tokio::time::timeout(Duration::from_secs(30), render("-/filter_complex").output()).await.unwrap().unwrap();
+    if String::from_utf8_lossy(&out.stderr).contains("Unrecognized option '/filter_complex'") {
+        out = tokio::time::timeout(Duration::from_secs(30), render("-filter_complex_script").output()).await.unwrap().unwrap();
+    }
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stdout).contains("progress=end"));
     let frames = ffmpeg(dir, &["-i", "movie.mp4", "-an", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]).await;
