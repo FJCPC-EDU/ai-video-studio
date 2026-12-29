@@ -5,7 +5,7 @@ mod process;
 mod tests;
 
 pub use ingest::{ingest, ingest_generated};
-pub use process::{process, validate_process};
+pub use process::process;
 use crate::{App, Asset, Error, Result};
 use axum::{
     extract::{DefaultBodyLimit, Path, Query, Request, State},
@@ -28,6 +28,7 @@ pub fn init(db: &Connection) -> Result<()> {
             job_id TEXT, result_index INTEGER, UNIQUE(job_id,result_index));
         CREATE INDEX IF NOT EXISTS assets_hash ON assets(hash);
         CREATE INDEX IF NOT EXISTS assets_created ON assets(created DESC);
+        CREATE INDEX IF NOT EXISTS assets_kind_created ON assets(kind,created);
         CREATE UNIQUE INDEX IF NOT EXISTS imported_hash ON assets(hash) WHERE source='import';
         CREATE VIRTUAL TABLE IF NOT EXISTS asset_search USING fts5(name, tags, tokenize='trigram');
         CREATE TRIGGER IF NOT EXISTS asset_add AFTER INSERT ON assets BEGIN
@@ -123,7 +124,8 @@ fn page(db: &Connection, f: Filter) -> Result<(Vec<Asset>, i64)> {
     if f.offset < 0 || !(1..=200).contains(&limit) || q.len() > 512 || q.contains('\0') {
         return Err(Error::bad("分页或搜索参数无效"));
     }
-    let mut filter = String::from("FROM assets WHERE (?1='' OR kind=?1) AND (?2='' OR source=?2)");
+    let mut filter = String::from("FROM assets WHERE (?2='' OR source=?2)");
+    if !f.kind.is_empty() { filter.push_str(" AND kind=?1"); }
     // FTS5 trigram has no tokens for one- or two-character CJK searches.
     let term = if q.chars().count() >= 3 {
         filter.push_str(" AND rowid IN (SELECT rowid FROM asset_search WHERE asset_search MATCH ?3)");
@@ -132,7 +134,11 @@ fn page(db: &Connection, f: Filter) -> Result<(Vec<Asset>, i64)> {
         filter.push_str(" AND (?3='' OR instr(lower(name),lower(?3)) OR instr(lower(json_extract(data,'$.tags')),lower(?3)))");
         q.to_owned()
     };
-    let total = db.query_row(&format!("SELECT count(*) {filter}"), params![f.kind,f.source,term], |r| r.get(0))?;
+    let total = if q.is_empty() && f.source.is_empty() && f.kind.is_empty() {
+        db.query_row("SELECT count(*) FROM assets", [], |r| r.get(0))?
+    } else {
+        db.query_row(&format!("SELECT count(*) {filter}"), params![f.kind,f.source,term], |r| r.get(0))?
+    };
     let mut stmt = db.prepare(&format!("SELECT data {filter} ORDER BY {order} LIMIT ?4 OFFSET ?5"))?;
     let mut rows = stmt.query(params![f.kind,f.source,term,limit,f.offset])?;
     let mut items = Vec::new();

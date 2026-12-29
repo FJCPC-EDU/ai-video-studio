@@ -11,6 +11,9 @@ import './style.css'
 type Mode = 'edit' | 'library' | 'create'
 type SaveState = 'saved' | 'saving' | 'error'
 type Page<T> = { items: T[]; total: number }
+const defaults = { q: '', kind: '', sort: 'newest' }
+const pageSize = 48
+const newest = (signal?: AbortSignal) => api<Page<Asset>>(`/api/assets?limit=${pageSize}&sort=newest`, { signal })
 const uid = () => crypto.randomUUID()
 const emptyProject = (): Project => ({
   id: uid(), name: '未命名工程', revision: 0, width: 1920, height: 1080, fps: 30,
@@ -36,9 +39,12 @@ export default function App() {
   const [saveState, setSaveState] = useState<SaveState>('saved')
   const [assets, setAssets] = useState<Asset[]>([])
   const [linkedAssets, setLinkedAssets] = useState<Asset[]>([])
-  const [assetTotal, setAssetTotal] = useState(0)
-  const [assetOffset, setAssetOffset] = useState(0)
-  const [assetQuery, setAssetQuery] = useState('')
+  const [firstPage, setFirstPage] = useState<Page<Asset>>({ items: [], total: 0 })
+  const [filters, setFilters] = useState(defaults)
+  const [results, setResults] = useState<Page<Asset> | null>(null)
+  const [offset, setOffset] = useState(0)
+  const [loading, setLoading] = useState(false)
+  const [failed, setFailed] = useState(false)
   const [selected, setSelected] = useState<Asset | null>(null)
   const [jobs, setJobs] = useState<Job[]>([])
   const [assistantOpen, setAssistantOpen] = useState(false)
@@ -53,7 +59,7 @@ export default function App() {
   const loadData = useCallback(async () => {
     const [ps, a, j] = await Promise.all([
       api<Project[]>('/api/projects'),
-      api<Page<Asset>>('/api/assets?offset=0&limit=48&sort=newest'),
+      newest(),
       api<Job[]>('/api/jobs'),
     ])
     const preferred = localStorage.getItem('studio-project')
@@ -63,13 +69,13 @@ export default function App() {
     const linked = await Promise.all(referenced.map(id => api<Asset>(`/api/assets/${encodeURIComponent(id)}`).catch(() => null)))
     latest.current = active
     if (active) localStorage.setItem('studio-project', active.id); else localStorage.removeItem('studio-project')
-    setProjects(ps); setProject(active); dirtyRef.current = false; setDirty(false); setAssets(a.items); setLinkedAssets(linked.filter((item): item is Asset => item !== null)); setAssetTotal(a.total); setJobs(j); loaded.current = true
+    setProjects(ps); setProject(active); dirtyRef.current = false; setDirty(false); setAssets(a.items); setLinkedAssets(linked.filter((item): item is Asset => item !== null)); setFirstPage(a); setJobs(j); loaded.current = true
   }, [])
   const connect = useCallback(async (secret: string) => {
     setConnecting(true); setError('')
     try {
       await api('/api/session', { method: 'POST', headers: { Authorization: `Bearer ${secret}` } })
-      setConnected(true); setToken(''); await loadData()
+      await loadData(); setConnected(true); setToken('')
     } catch (e) { setConnected(false); notify(e instanceof Error ? e.message : '连接失败') }
     finally { setConnecting(false) }
   }, [loadData, notify])
@@ -83,22 +89,64 @@ export default function App() {
     } else void api<{ok:boolean}>('/api/session').then(async () => { await loadData(); setConnected(true) }).catch(() => {})
   }, [connect, loadData])
 
-  const refresh = useCallback(async () => {
+  const rememberAssets = useCallback((items: Asset[]) => {
+    const ids = new Set(items.map(item => item.id))
+    setAssets(old => [...items, ...old.filter(item => !ids.has(item.id))])
+  }, [])
+  const refresh = useCallback(async (jobs?: Job[], signal?: AbortSignal) => {
     try {
-      const [a, j] = await Promise.all([
-        api<Page<Asset>>(`/api/assets?offset=${assetOffset}&limit=48&sort=newest&q=${encodeURIComponent(assetQuery)}`),
-        api<Job[]>('/api/jobs'),
-      ])
-      setAssets(old => assetOffset ? [...old, ...a.items.filter(item => !old.some(prev => prev.id === item.id))] : a.items)
-      setAssetTotal(a.total); setJobs(j)
-    } catch (e) { notify(e instanceof Error ? e.message : '刷新失败') }
-  }, [assetOffset, assetQuery, notify])
-  useEffect(() => { if (connected) void refresh() }, [connected, refresh])
+      const [a, j] = await Promise.all([newest(signal), jobs ?? api<Job[]>('/api/jobs')])
+      rememberAssets(a.items); setFirstPage(a); setOffset(0); setJobs(j)
+    } catch (e) { if (!signal?.aborted) notify(e instanceof Error ? e.message : '刷新失败') }
+  }, [rememberAssets, notify])
   useEffect(() => {
-    if (!connected || !jobs.some(j => j.status === 'queued' || j.status === 'running')) return
-    const timer = window.setInterval(() => { void refresh() }, 2000)
-    return () => window.clearInterval(timer)
-  }, [connected, jobs, refresh])
+    const active = jobs.filter(j => j.status === 'queued' || j.status === 'running')
+    if (!connected || !active.length) return
+    const controller = new AbortController()
+    let polling = false
+    const timer = window.setInterval(async () => {
+      if (polling) return
+      polling = true
+      try {
+        const next = await api<Job[]>('/api/jobs', { signal: controller.signal })
+        if (active.some(job => next.some(j => j.id === job.id && j.status === 'succeeded'))) await refresh(next, controller.signal)
+        else setJobs(next)
+      } catch (e) { if (!controller.signal.aborted) notify(e instanceof Error ? e.message : '刷新失败') }
+      finally { polling = false }
+    }, 2000)
+    return () => { window.clearInterval(timer); controller.abort() }
+  }, [connected, jobs, refresh, notify])
+
+  const filtered = !!(filters.q.trim() || filters.kind || filters.sort !== defaults.sort)
+  const library = results ?? firstPage
+  function changeFilters(next: typeof defaults) {
+    setFilters(next); setOffset(0); setResults(null); setSelected(null)
+  }
+  useEffect(() => {
+    if (mode !== 'library') return
+    setFailed(false)
+    if (!filtered && !offset) { setResults(null); setLoading(false); return }
+    const controller = new AbortController()
+    const { signal } = controller
+    setLoading(true)
+    const timer = window.setTimeout(async () => {
+      const params = new URLSearchParams({ ...filters, offset: String(offset), limit: String(pageSize) })
+      try {
+        const page = await api<Page<Asset>>(`/api/assets?${params}`, { signal })
+        if (signal.aborted) return
+        rememberAssets(page.items)
+        setResults(old => {
+          if (!offset) return page
+          const items = (old ?? firstPage).items.slice(0, offset)
+          const ids = new Set(items.map(a => a.id))
+          return { total: page.total, items: [...items, ...page.items.filter(a => !ids.has(a.id))] }
+        })
+      } catch (e) {
+        if (!signal.aborted) { setFailed(true); notify(e instanceof Error ? e.message : '加载素材失败') }
+      } finally { if (!signal.aborted) setLoading(false) }
+    }, filters.q && !offset ? 220 : 0)
+    return () => { window.clearTimeout(timer); controller.abort() }
+  }, [mode, filters, filtered, offset, firstPage, rememberAssets, notify])
 
   const edit = useCallback((next: Project) => { latest.current = next; dirtyRef.current = true; setProject(next); setDirty(true); setSaveState('saving') }, [])
   const saveLatest = useCallback(async function saveLatest() {
@@ -210,11 +258,30 @@ export default function App() {
       {mode === 'edit' && project && <Editor project={project} assets={editorAssets} onChange={edit} onImport={() => input.current?.click()}
         onLibrary={() => setMode('library')} notify={notify} onSelect={id => void selectAsset(editorAssets.find(a => a.id === id) ?? null)}/>} 
       {mode === 'edit' && !project && <section className="empty-project"><div className="brand-mark"><Plus/></div><h2>开始一个新工程</h2><p>工程、素材和任务会保存在本机。</p><button className="btn primary" onClick={() => void create()}>新建工程</button></section>}
-      {mode === 'library' && <section className="library-page"><div className="page-heading"><div><small>MEDIA LIBRARY</small><h1>素材库 <span>{assetTotal}</span></h1></div><div className="row"><input className="search" placeholder="搜索名称或标签" aria-label="搜索素材" value={assetQuery} onChange={e => { setAssetOffset(0); setAssetQuery(e.target.value) }}/><button className="btn primary" onClick={() => input.current?.click()}><Upload/>导入素材</button></div></div>
-        {!assets.length ? <div className="empty-state"><FolderOpen/><h2>还没有素材</h2><p>导入图片、视频或音频，开始创作。</p><button className="btn" onClick={() => input.current?.click()}><Upload/>选择文件</button></div> : <div className="library-grid">{assets.map(a => <button key={a.id} className="library-card" onClick={() => void selectAsset(a)} aria-label={`选择素材 ${a.name}`}>
+      {mode === 'library' && <section className="library-page">
+        <div className="page-heading"><div><small>MEDIA LIBRARY</small><h1>素材库 <span>{library.total}</span></h1></div>
+          <div className="row">
+            <input className="search" type="search" placeholder="搜索名称或标签" aria-label="搜索素材" value={filters.q} onChange={e => changeFilters({ ...filters, q: e.target.value })}/>
+            <button className="btn primary" onClick={() => input.current?.click()}><Upload/>导入素材</button>
+          </div>
+        </div>
+        <div className="row library-filters">
+          <select className="btn" aria-label="素材类型" value={filters.kind} onChange={e => changeFilters({ ...filters, kind: e.target.value })}>
+            <option value="">全部类型</option><option value="video">视频</option><option value="image">图片</option><option value="audio">音频</option>
+          </select>
+          <select className="btn" aria-label="素材排序" value={filters.sort} onChange={e => changeFilters({ ...filters, sort: e.target.value })}>
+            <option value="newest">最新导入</option><option value="oldest">最早导入</option><option value="name">名称升序</option>
+            <option value="size">大小降序</option><option value="duration">时长降序</option>
+          </select>
+          {filtered && <button className="btn" onClick={() => changeFilters(defaults)}>重置筛选</button>}
+        </div>
+        {failed ? <button className="btn" onClick={() => setFilters({ ...filters })}>重新加载</button> :
+          loading && !offset ? <p role="status">加载中…</p> :
+          !library.items.length && filtered ? <div className="empty-state" role="status"><FolderOpen/><h2>没有匹配的素材</h2><p>试试其他关键词或重置筛选。</p></div> :
+          !library.items.length ? <div className="empty-state"><FolderOpen/><h2>还没有素材</h2><p>导入图片、视频或音频，开始创作。</p><button className="btn" onClick={() => input.current?.click()}><Upload/>选择文件</button></div> : <div className="library-grid">{library.items.map(a => <button key={a.id} className="library-card" onClick={() => void selectAsset(a)} aria-label={`选择素材 ${a.name}`}>
           <span className="library-thumb">{a.thumb ? <img src={mediaUrl(a, 'thumb')} loading="lazy" alt=""/> : <FolderOpen/>}</span><b>{a.name}</b><small>{a.kind} · {a.width}×{a.height}{a.durationMs ? ` · ${Math.round(a.durationMs / 1000)} 秒` : ''}</small>
         </button>)}</div>}
-        {assetOffset + 48 < assetTotal && <button className="btn" onClick={() => setAssetOffset(n => n + 48)}>加载更多</button>}
+        {!failed && offset + pageSize < library.total && <button className="btn" disabled={loading} onClick={() => setOffset(n => n + pageSize)}>加载更多</button>}
       </section>}
       {mode === 'create' && <section className="create-page"><Generate assets={editorAssets} selected={selected} project={project} jobs={jobs} refresh={() => void refresh()} notify={notify} onAdd={a => { setSelected(a); setMode('edit') }} onClose={() => setMode('edit')}/></section>}
     </div>

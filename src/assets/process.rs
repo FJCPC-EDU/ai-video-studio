@@ -78,7 +78,7 @@ pub async fn process(ctx: JobContext, params: Value) -> Result<crate::Asset> {
         return Err(Error::bad("目标格式必须与素材类型一致"));
     }
     if spec.width.is_some() && original.kind == "audio" { return Err(Error::bad("音频不支持画面尺寸")); }
-    if let (Some(start), Some(end)) = (spec.start_ms, spec.end_ms) {
+    if let Some(end) = spec.end_ms {
         if original.duration_ms <= 0 || end > original.duration_ms { return Err(Error::bad("处理时间范围超出素材时长")); }
     }
     let _slot = tokio::select! {

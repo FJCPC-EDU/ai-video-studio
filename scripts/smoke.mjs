@@ -10,7 +10,7 @@ import { pipeline } from 'node:stream/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 import { chromium } from 'playwright-core'
 
-const base = 'http://127.0.0.1:8787'
+const base = 'http://127.0.0.1:' + (process.env.STUDIO_TEST_PORT || '8787')
 const token = process.env.STUDIO_TOKEN
 assert.ok(token)
 const auth = { Authorization: `Bearer ${token}` }
@@ -36,7 +36,7 @@ async function empty() {
 async function firstLaunch() {
   assert.equal((await fetch(`${base}/api/projects`)).status, 401)
   await empty()
-  const browser = await chromium.launch()
+  const browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || undefined })
   const errors = []
   try {
     const page = await browser.newPage()
@@ -103,7 +103,7 @@ async function projectSwitcher() {
   const id = randomUUID()
   await save('PUT', `/projects/${id}`, { ...source, id, name: '工程切换检查', revision: 0,
     tracks: [{ ...source.tracks[0], id: randomUUID(), clips: [] }] })
-  const browser = await chromium.launch()
+  const browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || undefined })
   const errors = []
   try {
     const page = await browser.newPage()
@@ -114,6 +114,47 @@ async function projectSwitcher() {
     await page.locator('.project-name').click()
     await page.getByRole('menuitem', { name: '剪辑恢复检查' }).click()
     await page.getByRole('button', { name: '剪辑恢复检查' }).waitFor()
+    await page.getByRole('button', { name: '素材库', exact: true }).first().click()
+    await page.getByLabel('素材类型').selectOption('audio')
+    await page.getByText('没有匹配的素材').waitFor()
+    await page.getByRole('button', { name: '剪辑台', exact: true }).click()
+    await page.locator('.ed-card').filter({ hasText: 'source.mp4' }).waitFor()
+    await page.getByRole('button', { name: '素材库', exact: true }).first().click()
+    await page.getByLabel('搜索素材').fill('source')
+    await page.getByLabel('素材排序').selectOption('size')
+    const query = page.waitForResponse(response => {
+      const url = new URL(response.url())
+      return url.pathname === '/api/assets' && url.searchParams.get('kind') === 'video' &&
+        url.searchParams.get('sort') === 'size' && url.searchParams.get('q') === 'source' && response.ok()
+    })
+    await page.getByLabel('素材类型').selectOption('video')
+    await query
+    await page.getByRole('button', { name: '选择素材 source.mp4' }).waitFor()
+    await page.getByLabel('搜索素材').fill('missing')
+    await page.getByText('没有匹配的素材').waitFor()
+    await page.getByRole('button', { name: '重置筛选' }).click()
+    await page.getByRole('button', { name: '选择素材 source.mp4' }).waitFor()
+    assert.equal(await page.getByLabel('素材类型').inputValue(), '')
+    assert.equal(await page.getByLabel('素材排序').inputValue(), 'newest')
+    assert.equal(await page.getByLabel('搜索素材').inputValue(), '')
+    const sample = (await get('/assets')).items[0]
+    const rows = Array.from({ length: 49 }, (_, i) => ({ ...sample, id: String(i), name: 'clip-' + i, thumb: false }))
+    await page.route('**/api/assets?*', route => {
+      const params = new URL(route.request().url()).searchParams
+      if (params.get('q') !== 'clip') return route.continue()
+      const offset = Number(params.get('offset'))
+      return route.fulfill({ json: { items: rows.slice(offset, offset + Number(params.get('limit'))), total: rows.length } })
+    })
+    await page.getByLabel('搜索素材').fill('clip')
+    await page.getByRole('button', { name: '加载更多' }).click()
+    await page.getByRole('button', { name: '选择素材 clip-48' }).waitFor()
+    assert.equal(await page.locator('.library-card').count(), 49)
+    await page.setViewportSize({ width: 390, height: 844 })
+    assert.ok(await page.locator('.library-page').evaluate(el => el.scrollWidth <= el.clientWidth))
+    await page.getByLabel('素材类型').selectOption('audio')
+    await page.getByRole('button', { name: '加载更多' }).waitFor()
+    assert.equal(await page.locator('.library-card').count(), 48)
+    await page.setViewportSize({ width: 1280, height: 720 })
     const restored = page.waitForResponse(response => new URL(response.url()).pathname === '/api/projects' && response.ok())
     await page.reload()
     await restored
