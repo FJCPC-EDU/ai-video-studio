@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import type { Asset, Project } from '../model.ts'
-import { MAX_MS, addTrack, appendAsset, changeTrack, duration, end, insert, reorder, replace, retime, snapTime, split, timecode, trim } from './edit.ts'
+import { MAX_MS, addTrack, appendAsset, changeTrack, duration, end, exportSrt, importSrt, insert, reorder, replace, retime, snapTime, split, timecode, trim } from './edit.ts'
 
 const empty: Project = { id: 'test', name: '剪辑测试', revision: 0, width: 1920, height: 1080, fps: 25, tracks: [] }
 const asset: Asset = { id: 'v', kind: 'video', name: 'v', source: 'import', tags: [], size: 100, width: 480, height: 270,
@@ -59,4 +59,27 @@ test('字幕和图片无源时间偏移，吸附支持尾端，时间码可跨�
   assert.equal(snapTime(190, [500], 12, 300), 200)
   assert.equal(snapTime(180, [500], 12, 300), 180)
   assert.equal(timecode(3600120, 25), '01:00:00:03')
+})
+
+test('SRT 导入独立轨道，按毫秒排序，保留多行和原轨道', () => {
+  const original = insert(empty, '原字幕', 0).project
+  const result = importSrt(original, '\uFEFF2\r\n00:00:01,234 --> 00:00:02,345\r\n乙\r\n\r\n1\r\n00:00:00,001 --> 00:00:01,234\r\n甲\r\nA')
+  const [first, second] = result.project.tracks
+  assert.equal(original.tracks.length, 1)
+  assert.equal(first, original.tracks[0])
+  assert.equal(result.clip, second.clips[0])
+  assert.equal(result.clip.durationMs, 1233)
+  const output = exportSrt([{ ...first, hidden: true }, second])
+  assert.equal(output, '1\r\n00:00:00,001 --> 00:00:01,234\r\n甲\r\nA\r\n\r\n2\r\n00:00:01,234 --> 00:00:02,345\r\n乙\r\n')
+  assert.equal(exportSrt(importSrt(empty, output).project.tracks), output)
+  assert.throws(() => exportSrt([]), /可见字幕/)
+})
+
+test('SRT 批量拒绝空白、错误时间、超长文字、重叠和越界', () => {
+  const valid = '00:00:01,000 --> 00:00:02,000\n甲'
+  for (const bad of ['', '1', valid.replace('01,', '65,'), valid.replace('02,', '01,'),
+    valid.replace('甲', '字'.repeat(501)), valid.replace('00:00:02', '06:00:02'), valid + '\n\n' + valid]) {
+    assert.throws(() => importSrt(empty, bad))
+  }
+  assert.equal(empty.tracks.length, 0)
 })

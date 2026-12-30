@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import type { Clip } from '../model.ts'
-import { grade, histogram, place, sample } from './frame.ts'
+import { clipAt, grade, histogram, place, sample } from './frame.ts'
 
 const clip: Clip = { id:'a', startMs:500, durationMs:1000, inMs:100, speed:2, volume:2, opacity:.5,
   fadeInMs:800, fadeOutMs:800, x:20, y:-10, scale:.5, rotation:90,
@@ -26,4 +26,15 @@ test('调色只在输出时截断，保留透明度，直方图分通道计数',
   const bins = histogram(pixels)
   assert.deepEqual(bins.map(row => row.length), [256,256,256])
   assert.deepEqual([bins[0][82], bins[1][31], bins[2][0]], [2,2,2])
+})
+
+test('乱序轨道可反向定位，间隙与右端点为空', () => {
+  const last = { ...clip, startMs: 1700 }
+  const clips = [last, clip]
+  assert.equal(clipAt(clips, 1700), last)
+  assert.equal(clipAt(clips, 1500), undefined)
+  assert.equal(clipAt(clips, 1499), clip)
+  assert.equal(clipAt(clips, 499), undefined)
+  assert.equal(clipAt(clips, 2700), undefined)
+  assert.equal(clips[0], last)
 })

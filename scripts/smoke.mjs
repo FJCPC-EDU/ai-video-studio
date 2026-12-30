@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { createWriteStream, openAsBlob } from 'node:fs'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
@@ -119,6 +119,18 @@ async function projectSwitcher() {
     await page.getByText('没有匹配的素材').waitFor()
     await page.getByRole('button', { name: '剪辑台', exact: true }).click()
     await page.locator('.ed-card').filter({ hasText: 'source.mp4' }).waitFor()
+    await page.getByRole('button', { name: '文字', exact: true }).click()
+    const srt = '1\r\n00:00:00,123 --> 00:00:00,567\r\n开场\r\n第一行\r\n\r\n2\r\n00:00:00,567 --> 00:00:01,000\r\n结束\r\n'
+    const chooser = page.waitForEvent('filechooser')
+    await page.getByRole('button', { name: '导入 SRT' }).click()
+    await (await chooser).setFiles({ name: '字幕.srt', mimeType: 'application/x-subrip', buffer: Buffer.from(srt) })
+    const undo = page.getByTitle('撤销 Ctrl/⌘ Z')
+    await page.locator('button[title^="撤销"]:enabled').waitFor()
+    const download = page.waitForEvent('download')
+    await page.getByRole('button', { name: '导出 SRT' }).click()
+    assert.equal(await readFile(await (await download).path(), 'utf8'), srt)
+    await undo.click()
+    assert.ok(await undo.isDisabled())
     await page.getByRole('button', { name: '素材库', exact: true }).first().click()
     await page.getByLabel('搜索素材').fill('source')
     await page.getByLabel('素材排序').selectOption('size')

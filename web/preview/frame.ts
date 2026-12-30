@@ -38,3 +38,22 @@ export function grade(pixels: Uint8ClampedArray, c: Clip) {
     pixels[i + 2] = luma + (b - luma) * saturation + c.brightness - warmth
   }
 }
+
+// Saved projects may contain unordered clips. Edits replace the array.
+const ordered = new WeakMap<Clip[], Clip[]>()
+export function clipAt(clips: Clip[], ms: number) {
+  if (clips.length < 2) return clips.find(c => c.startMs <= ms && ms < c.startMs + c.durationMs)
+  let sorted = ordered.get(clips)
+  if (!sorted) {
+    sorted = clips.slice().sort((a, b) => a.startMs - b.startMs)
+    ordered.set(clips, sorted)
+  }
+  let lo = 0, hi = sorted.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (sorted[mid].startMs <= ms) lo = mid + 1
+    else hi = mid
+  }
+  const c = sorted[lo - 1]
+  return c && ms < c.startMs + c.durationMs ? c : undefined
+}
