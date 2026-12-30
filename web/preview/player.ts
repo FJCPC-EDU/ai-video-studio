@@ -1,7 +1,7 @@
 import { mediaUrl } from '../api'
 import type { Asset, PreviewProps } from '../model'
 import { compositor } from './composite'
-import { histogram, place, sample } from './frame'
+import { clipAt, histogram, place, sample } from './frame'
 
 type Playback = PreviewProps & { length: number; rate: number; muted: boolean; original: boolean; sources: Map<string, Asset> }
 type Stream = {
@@ -108,7 +108,7 @@ export function player(canvas: HTMLCanvasElement, status: (message: string, erro
     let waiting = false, error = ''
     for (let i = project.tracks.length - 1; i >= 0; i--) {
       const track = project.tracks[i]
-      const c = track.clips.find(c => c.startMs <= ms && ms < c.startMs + c.durationMs)
+      const c = clipAt(track.clips, ms)
       if (!c) continue
       const frame = sample(c, ms)!
       const visible = !track.hidden && track.kind !== 'audio' && c.opacity > 0

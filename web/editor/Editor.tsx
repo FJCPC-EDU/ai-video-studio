@@ -3,7 +3,7 @@ import { CheckCircle2, ChevronRight, Folder, Image as ImageIcon, Music2, Plus, S
 import type { Asset, Clip, EditorProps, Project, Track } from '../model'
 import { mediaUrl } from '../api'
 import Preview from '../preview/Preview'
-import { clamp, duplicate, duration, end, insert, names, neutral, replace, split, timecode } from './edit'
+import { clamp, duplicate, duration, end, exportSrt, importSrt, insert, names, neutral, replace, split, timecode } from './edit'
 import Timeline from './Timeline'
 import Inspector from './Inspector'
 import './editor.css'
@@ -17,17 +17,31 @@ const looks = {
   黑白: { ...neutral, contrast: 12, saturation: -100 },
   柔光: { ...neutral, brightness: 14, contrast: -20 },
 }
-const Bin = memo(function Bin({ assets, onLibrary, onImport, active, add, apply, canGrade }: Pick<EditorProps, 'assets'|'onLibrary'|'onImport'> & {
-  active?: string; add: (source: Asset | string) => void; apply: (fields: Partial<Clip>) => void; canGrade: boolean
+const Bin = memo(function Bin({ assets, onLibrary, onImport, active, add, readSrt, downloadSrt, apply, canGrade }: Pick<EditorProps, 'assets'|'onLibrary'|'onImport'> & {
+  readSrt: (file: File) => void; downloadSrt: () => void; active?: string; add: (source: Asset | string) => void; apply: (fields: Partial<Clip>) => void; canGrade: boolean
 }) {
   const [tab, setTab] = useState(0)
   const [search, setSearch] = useState<string | null>(null)
   const [text, setText] = useState('')
   const [limit, setLimit] = useState(32)
-  const visible = assets.filter(a => (a.kind === 'audio') === (tab === 1) && [a.name, ...a.tags].join(' ').toLowerCase().includes(search?.trim().toLowerCase() ?? ''))
+  const file = useRef<HTMLInputElement>(null)
+  const visible = useMemo(() => {
+    if (tab > 1) return []
+    const query = search?.trim().toLowerCase()
+    return assets.filter(a => (a.kind === 'audio') === (tab === 1) && (!query || [a.name, ...a.tags].join(' ').toLowerCase().includes(query)))
+  }, [assets, tab, search])
   return <aside className="ed-bin">
     <div className="ed-tabs">{tabs.map(([title, Icon], i) => <button key={title} aria-pressed={tab === i} onClick={() => { setTab(i); setSearch(null); setLimit(32) }}><Icon/>{title}</button>)}</div>
-    {tab === 2 ? <div className="ed-block"><b>手动字幕</b><textarea placeholder="输入字幕内容" aria-label="字幕内容" maxLength={500} value={text} onChange={e => setText(e.target.value)}/><button className="ed-add" disabled={!text.trim()} onClick={() => add(text.trim())}><Plus/>在播放头添加字幕</button></div>
+    {tab === 2 ? <div className="ed-block"><b>手动字幕</b><textarea placeholder="输入字幕内容" aria-label="字幕内容" maxLength={500} value={text} onChange={e => setText(e.target.value)}/><button className="ed-add" disabled={!text.trim()} onClick={() => add(text.trim())}><Plus/>在播放头添加字幕</button>
+      <p>导入 UTF-8 字幕到新轨道，导出所有可见字幕。</p>
+      <input hidden type="file" accept=".srt" aria-label="选择 SRT 文件" ref={file} onChange={e => {
+        const selected = e.target.files?.[0]
+        e.target.value = ''
+        if (selected) readSrt(selected)
+      }}/>
+      <button className="ed-add" onClick={() => file.current?.click()}>导入 SRT</button>{' '}
+      <button className="ed-add" onClick={downloadSrt}>导出 SRT</button>
+    </div>
     : tab === 3 ? <div className="ed-block"><b>调色预设</b>{!canGrade && <p>请先选择可编辑的视频或图片片段</p>}<div className="ed-cards">{Object.entries(looks).map(([name, fields]) => <button className="ed-add" key={name} disabled={!canGrade} onClick={() => apply(fields)}>{name}</button>)}</div></div>
     : <>
       <div className="ed-bin-title">{search === null ? <><b>{tab ? '项目音频' : '项目素材'}</b><small>{visible.length}</small><span/><button title="搜索素材" aria-label="搜索素材" onClick={() => setSearch('')}><Search/></button></> : <><input autoFocus aria-label="搜索素材" placeholder="按名称或标签搜索" value={search} onChange={e => setSearch(e.target.value)}/><button aria-label="关闭搜索" onClick={() => setSearch(null)}><X/></button></>}
@@ -118,6 +132,23 @@ function Workspace({ project, assets, onChange, onImport, onLibrary, onSelect, n
   function add(source: Asset | string, ms?: number, target?: Track) {
     attempt(() => added(insert(project, source, ms ?? (typeof source === 'string' ? timeMs : undefined), target)))
   }
+  async function readSrt(file: File) {
+    if (file.size > 4 * 1024 * 1024) return notify('SRT 文件不能超过 4 MB')
+    let source: string
+    try { source = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer()) }
+    catch { return notify('读取失败，请选择 UTF-8 编码的 SRT 文件') }
+    if (!root.current || history.current !== tracks) return notify('时间线已更改，请重新导入')
+    attempt(() => added(importSrt(project, source)))
+  }
+  function downloadSrt() {
+    attempt(() => {
+      const link = document.createElement('a')
+      link.download = project.name + '.srt'
+      link.href = URL.createObjectURL(new Blob([exportSrt(tracks)], { type: 'application/x-subrip;charset=utf-8' }))
+      link.click()
+      setTimeout(() => URL.revokeObjectURL(link.href), 1000)
+    })
+  }
   function update(fields: Partial<Clip>, group?: string) {
     if (clip && track) attempt(() => commit(replace(project, track, clip, [{ ...clip, ...fields }]), group))
   }
@@ -149,10 +180,12 @@ function Workspace({ project, assets, onChange, onImport, onLibrary, onSelect, n
     e.preventDefault()
   }
   const keys = useRef(keydown)
-  const bin = useRef({ add, update })
-  useLayoutEffect(() => { keys.current = keydown; bin.current = { add, update } })
+  const bin = useRef({ add, update, readSrt, downloadSrt })
+  useLayoutEffect(() => { keys.current = keydown; bin.current = { add, update, readSrt, downloadSrt } })
   const binActions = useMemo(() => ({
     add: (source: Asset | string) => bin.current.add(source),
+    readSrt: (file: File) => bin.current.readSrt(file),
+    downloadSrt: () => bin.current.downloadSrt(),
     apply: (fields: Partial<Clip>) => bin.current.update(fields),
   }), [])
   useEffect(() => {

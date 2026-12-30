@@ -72,11 +72,7 @@ export function insert(p: Project, source: Asset | string, at?: number, track?: 
     t = p.tracks.find(a => !prev.includes(a))!
   }
   if (t.kind !== kind) throw Error(`请拖到${names[kind]}轨道`)
-  const clip: Clip = {
-    id: uid(), ...(text ? { text: source } : { assetId: source.id }),
-    startMs: at ?? trackEnd(t), durationMs, inMs: 0, speed: 1, volume: 1, opacity: 1,
-    scale: 1, x: 0, y: 0, rotation: 0, fadeInMs: 0, fadeOutMs: 0, ...neutral,
-  }
+  const clip = makeClip(source, at ?? trackEnd(t), durationMs)
   return { project: replace(p, t, null, [clip]), clip }
 }
 
@@ -125,4 +121,52 @@ export function snapTime(ms: number, anchors: number[], tolerance: number, width
     }
   }
   return Math.max(0, Math.round(result))
+}
+
+function makeClip(source: Asset | string, startMs: number, durationMs: number): Clip {
+  return {
+    id: uid(), ...(typeof source === 'string' ? { text: source } : { assetId: source.id }),
+    startMs, durationMs, inMs: 0, speed: 1, volume: 1, opacity: 1,
+    scale: 1, x: 0, y: 0, rotation: 0, fadeInMs: 0, fadeOutMs: 0, ...neutral,
+  }
+}
+
+function parseTime(value: string, index: number) {
+  const match = /^(\d{2}):([0-5]\d):([0-5]\d)[,.](\d{3})$/.exec(value)
+  if (!match) throw Error('第 ' + index + ' 条字幕时间格式无效')
+  const [, h, m, s, ms] = match.map(Number)
+  return ((h * 60 + m) * 60 + s) * 1000 + ms
+}
+
+export function importSrt(project: Project, source: string) {
+  const next = addTrack(project, 'subtitle')
+  const track = next.tracks.find(t => !project.tracks.includes(t))!
+  const blocks = source.trim().replace(/\r\n?/g, '\n').split(/\n[ \t]*\n+/, 2001)
+  if (blocks.length > 2000) throw Error('项目最多支持 2,000 个片段')
+  const clips = blocks.map((block, i) => {
+    const lines = block.trim().split('\n')
+    if (/^\d+$/.test(lines[0].trim())) lines.shift()
+    const times = lines.shift()?.trim().split(/\s*-->\s*/)
+    const text = lines.join('\n').trim()
+    if (times?.length !== 2 || !text || text.length > 500 || text.includes('\0') || /^\d\d:\d\d:\d\d[,.]\d{3}\s*-->/m.test(text)) {
+      throw Error('第 ' + (i + 1) + ' 条字幕无效，请检查格式和文字长度（1–500 字符）')
+    }
+    const start = parseTime(times[0], i + 1)
+    return makeClip(text, start, parseTime(times[1], i + 1) - start)
+  })
+  const result = replace(next, track, null, clips)
+  return { project: result, clip: result.tracks.find(t => t.id === track.id)!.clips[0] }
+}
+
+function srtTime(ms: number) {
+  return timecode(ms, 1).slice(0, 8) + ',' + String(ms % 1000).padStart(3, '0')
+}
+
+export function exportSrt(tracks: Track[]) {
+  const clips = tracks.flatMap(t => t.kind === 'subtitle' && !t.hidden ? t.clips : [])
+  if (!clips.length) throw Error('没有可导出的可见字幕')
+  return clips.sort((a, b) => a.startMs - b.startMs).map((c, i) => [
+    i + 1, srtTime(c.startMs) + ' --> ' + srtTime(end(c)),
+    c.text!.trim().replace(/\r?\n(?:[ \t]*\r?\n)*/g, '\r\n'), '',
+  ].join('\r\n')).join('\r\n')
 }
