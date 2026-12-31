@@ -46,7 +46,7 @@ async function firstLaunch() {
     // A fresh browser context simulates the desktop WebView receiving the fragment.
     const desktop = await browser.newPage()
     desktop.on('pageerror', error => errors.push(error.message))
-    const reads = ['session', 'projects', 'assets'].map(path => desktop.waitForResponse(response =>
+    const reads = ['session', 'project-summaries', 'assets'].map(path => desktop.waitForResponse(response =>
       new URL(response.url()).pathname === `/api/${path}` && response.ok()))
     await desktop.goto(`${base}/#token=${encodeURIComponent(token)}`)
     await Promise.all(reads)
@@ -108,7 +108,7 @@ async function projectSwitcher() {
   try {
     const page = await browser.newPage()
     page.on('pageerror', error => errors.push(error.message))
-    const loaded = page.waitForResponse(response => new URL(response.url()).pathname === '/api/projects' && response.ok())
+    const loaded = page.waitForResponse(response => new URL(response.url()).pathname === '/api/project-summaries' && response.ok())
     await page.goto(`${base}/#token=${encodeURIComponent(token)}`)
     await loaded
     await page.locator('.project-name').click()
@@ -167,7 +167,7 @@ async function projectSwitcher() {
     await page.getByRole('button', { name: '加载更多' }).waitFor()
     assert.equal(await page.locator('.library-card').count(), 48)
     await page.setViewportSize({ width: 1280, height: 720 })
-    const restored = page.waitForResponse(response => new URL(response.url()).pathname === '/api/projects' && response.ok())
+    const restored = page.waitForResponse(response => new URL(response.url()).pathname === '/api/project-summaries' && response.ok())
     await page.reload()
     await restored
     await page.getByRole('button', { name: '剪辑恢复检查' }).waitFor()
@@ -175,11 +175,53 @@ async function projectSwitcher() {
   } finally { await browser.close() }
 }
 
+async function projectCopy() {
+  const source = (await get('/projects')).find(item => item.name === '剪辑恢复检查')
+  assert.ok(source)
+  const copyPath = '/api/projects/' + source.id + '/duplicate'
+  const stale = await fetch(base + copyPath, {
+    method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ revision: source.revision + 1 }),
+  })
+  assert.equal(stale.status, 409)
+  assert.equal((await get('/project-summaries')).length, 2)
+
+  const browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || undefined })
+  try {
+    const page = await browser.newPage()
+    await page.goto(base + '/#token=' + encodeURIComponent(token))
+    await page.locator('.project-name').click()
+    await page.getByRole('menuitem', { name: source.name, exact: true }).click()
+    await page.getByRole('button', { name: source.name, exact: true }).waitFor()
+    await page.locator('.project-name').click()
+    const created = page.waitForResponse(response => new URL(response.url()).pathname === copyPath && response.ok())
+    await page.getByRole('menuitem', { name: '复制当前工程' }).click()
+    const copy = await (await created).json()
+    assert.notEqual(copy.id, source.id)
+    assert.deepEqual(copy, { ...source, id: copy.id, name: source.name + ' 副本', revision: 0 })
+    await page.getByRole('button', { name: source.name, exact: true }).waitFor()
+    assert.deepEqual((await get('/project-summaries')).find(item => item.id === copy.id), { id: copy.id, name: copy.name })
+
+    const changed = { ...copy, name: '副本已独立编辑', tracks: [{ ...copy.tracks[0], clips: [] }] }
+    await save('PUT', '/projects/' + copy.id, changed)
+    const opened = page.waitForResponse(response => new URL(response.url()).pathname === '/api/projects/' + copy.id && response.ok())
+    await page.getByRole('menuitem', { name: copy.name, exact: true }).click()
+    await opened
+    await page.getByRole('button', { name: changed.name, exact: true }).waitFor()
+    assert.deepEqual(await get('/projects/' + source.id), source)
+    // Keep the original media reference in the copy for the restart check.
+    await save('PUT', '/projects/' + copy.id, { ...copy, revision: 1 })
+  } finally { await browser.close() }
+}
+
 async function recoverAndExport(dir) {
   const projects = await get('/projects')
-  assert.equal(projects.length, 2)
+  assert.equal(projects.length, 3)
+  const copy = projects.find(item => item.name === '剪辑恢复检查 副本')
+  assert.equal(copy?.revision, 2)
   const project = projects.find(item => item.name === '剪辑恢复检查')
   assert.ok(project)
+  assert.deepEqual(copy.tracks, project.tracks)
   const clip = project.tracks[0].clips[0]
   assert.equal(clip.inMs, 500)
   assert.equal(clip.assetId, (await get('/assets')).items[0].id)
@@ -214,5 +256,6 @@ try {
     await firstLaunch()
     await importAndSave(dir)
     await projectSwitcher()
+    await projectCopy()
   }
 } finally { await rm(dir, { recursive: true, force: true }) }
