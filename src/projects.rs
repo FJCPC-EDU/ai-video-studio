@@ -1,6 +1,6 @@
 use crate::{assets, now, App, Error, Result};
-use axum::{extract::{Path, State}, routing::get, Json, Router};
-use rusqlite::{params, Connection, OptionalExtension};
+use axum::{extract::{Path, State}, routing::{get, post}, Json, Router};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -39,7 +39,11 @@ pub fn init(db:&Connection)->Result<()> {
         CREATE INDEX IF NOT EXISTS project_assets_asset ON project_assets(asset_id);")?;
     Ok(())
 }
-pub fn routes()->Router<App> { Router::new().route("/projects",get(list).post(create)).route("/projects/{id}",get(get_one).put(save).delete(remove)) }
+pub fn routes()->Router<App> {
+    Router::new().route("/project-summaries",get(summaries)).route("/projects",get(list).post(create))
+        .route("/projects/{id}",get(get_one).put(save).delete(remove))
+        .route("/projects/{id}/duplicate",post(duplicate))
+}
 
 fn validate(p:&Project)->Result<HashSet<String>> {
     if p.id.is_empty() || p.id.len()>128 || p.name.trim().is_empty() || p.name.chars().count()>120 || p.revision<0
@@ -102,19 +106,49 @@ async fn list(State(app):State<App>)->Result<Json<Vec<Project>>>{
     let rows=stmt.query_map([],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(Json(rows.into_iter().map(from_row).collect::<Result<_>>()?))
 }
+#[derive(Serialize)]
+struct ProjectSummary { id:String, name:String }
+
+async fn summaries(State(app):State<App>)->Result<Json<Vec<ProjectSummary>>>{
+    let db=app.db()?;
+    let mut stmt=db.prepare("SELECT id,name FROM projects ORDER BY updated_at DESC, rowid DESC")?;
+    let rows=stmt.query_map([],|r|Ok(ProjectSummary{id:r.get(0)?,name:r.get(1)?}))?;
+    Ok(Json(rows.collect::<rusqlite::Result<_>>()?))
+}
+
 async fn get_one(State(app):State<App>,Path(pid):Path<String>)->Result<Json<Project>>{Ok(Json(fetch(&app.db()?,&pid)?))}
 async fn create(State(app):State<App>,Json(mut p):Json<Project>)->Result<Json<Project>>{
     p.revision=0; save_inner(&app,p,true).map(Json)
 }
+#[derive(Deserialize)]
+struct DuplicateProject { revision:i64 }
+
+async fn duplicate(State(app):State<App>,Path(pid):Path<String>,Json(input):Json<DuplicateProject>)->Result<Json<Project>>{
+    let mut db=app.db()?;
+    let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut p=fetch(&tx,&pid)?;
+    if p.revision!=input.revision {return Err(Error::conflict("工程已更新，请重新打开后再复制"));}
+    p.id=crate::id();
+    p.name=format!("{} 副本",p.name.chars().take(117).collect::<String>().trim_end());
+    let p=write_project(&tx,p,true)?;
+    tx.commit()?;
+    Ok(Json(p))
+}
+
 async fn save(State(app):State<App>,Path(pid):Path<String>,Json(p):Json<Project>)->Result<Json<Project>>{
     if p.id!=pid {return Err(Error::bad("工程路径与内容 ID 不一致"));}
     save_inner(&app,p,false).map(Json)
 }
-fn save_inner(app:&App,mut p:Project,create:bool)->Result<Project>{
+fn save_inner(app:&App,p:Project,create:bool)->Result<Project>{
+    let mut db=app.db()?;
+    let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let p=write_project(&tx,p,create)?;
+    tx.commit()?;
+    Ok(p)
+}
+fn write_project(tx:&Transaction<'_>,mut p:Project,create:bool)->Result<Project>{
     let refs=validate(&p)?;
-    for aid in &refs { assets::get(app,aid)?; }
-    let mut db=app.db()?; let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let asset_map=refs.iter().map(|aid|assets::metadata(&tx,aid).map(|asset|(aid.clone(),asset)))
+    let asset_map=refs.iter().map(|aid|assets::metadata(tx,aid).map(|asset|(aid.clone(),asset)))
         .collect::<Result<HashMap<_,_>>>()?;
     validate_asset_refs(&p,&asset_map)?;
     let current:Option<i64>=tx.query_row("SELECT revision FROM projects WHERE id=?",[&p.id],|r|r.get(0)).optional()?;
@@ -131,7 +165,7 @@ fn save_inner(app:&App,mut p:Project,create:bool)->Result<Project>{
         params![p.id,p.name,p.revision,now(),data])?;
     tx.execute("DELETE FROM project_assets WHERE project_id=?",[&p.id])?;
     for aid in refs { tx.execute("INSERT INTO project_assets(project_id,asset_id) VALUES(?,?)",params![p.id,aid])?; }
-    tx.commit()?; Ok(p)
+    Ok(p)
 }
 async fn remove(State(app):State<App>,Path(pid):Path<String>)->Result<Json<bool>>{
     let db=app.db()?; let changed=db.execute("DELETE FROM projects WHERE id=?",[pid])?;

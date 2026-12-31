@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowDownToLine, Check, ChevronDown, CircleAlert, FolderOpen, LoaderCircle, Moon, Plus, Settings2, Sparkles, Sun, Upload, X } from 'lucide-react'
+import { ArrowDownToLine, Check, ChevronDown, CircleAlert, Copy, FolderOpen, LoaderCircle, Moon, Plus, Settings2, Sparkles, Sun, Upload, X } from 'lucide-react'
 import Editor from './editor/Editor'
 import Generate from './ai/Generate'
 import Settings from './ai/Settings'
@@ -10,10 +10,19 @@ import './style.css'
 
 type Mode = 'edit' | 'library' | 'create'
 type SaveState = 'saved' | 'saving' | 'error'
+type ProjectSummary = Pick<Project, 'id' | 'name'>
 type Page<T> = { items: T[]; total: number }
 const defaults = { q: '', kind: '', sort: 'newest' }
 const pageSize = 48
 const newest = (signal?: AbortSignal) => api<Page<Asset>>(`/api/assets?limit=${pageSize}&sort=newest`, { signal })
+const projectUrl = (id: string) => `/api/projects/${encodeURIComponent(id)}`
+const readLinkedAssets = async (project: Project | null, assets: Asset[]) => {
+  const known = new Set(assets.map(asset => asset.id))
+  const ids = new Set(project?.tracks.flatMap(track => track.clips.flatMap(clip => clip.assetId ? [clip.assetId] : [])))
+  const rows = await Promise.all([...ids].filter(id => !known.has(id))
+    .map(id => api<Asset>(`/api/assets/${encodeURIComponent(id)}`).catch(() => null)))
+  return rows.filter((item): item is Asset => item !== null)
+}
 const uid = () => crypto.randomUUID()
 const emptyProject = (): Project => ({
   id: uid(), name: '未命名工程', revision: 0, width: 1920, height: 1080, fps: 30,
@@ -27,10 +36,12 @@ export default function App() {
   const [error, setError] = useState('')
   const [mode, setMode] = useState<Mode>('edit')
   const [project, setProject] = useState<Project | null>(null)
-  const [projects, setProjects] = useState<Project[]>([])
+  const [projects, setProjects] = useState<ProjectSummary[]>([])
   const [projectMenu, setProjectMenu] = useState(false)
   const latest = useRef<Project | null>(null)
-  const linkedGeneration = useRef(0)
+  const projectGeneration = useRef(0)
+  const duplicating = useRef(false)
+  const [copyPending, setCopyPending] = useState(false)
   const loaded = useRef(false)
   const [dirty, setDirty] = useState(false)
   const dirtyRef = useRef(false)
@@ -58,18 +69,17 @@ export default function App() {
   const notify = useCallback((message: string) => { setError(message); window.setTimeout(() => setError(v => v === message ? '' : v), 5000) }, [])
   const loadData = useCallback(async () => {
     const [ps, a, j] = await Promise.all([
-      api<Project[]>('/api/projects'),
+      api<ProjectSummary[]>('/api/project-summaries'),
       newest(),
       api<Job[]>('/api/jobs'),
     ])
     const preferred = localStorage.getItem('studio-project')
-    const active = ps.find(item => item.id === preferred) ?? ps[0] ?? null
-    const referenced = [...new Set(active?.tracks.flatMap(t => t.clips.flatMap(c => c.assetId ? [c.assetId] : [])) ?? [])]
-      .filter(id => !a.items.some(asset => asset.id === id))
-    const linked = await Promise.all(referenced.map(id => api<Asset>(`/api/assets/${encodeURIComponent(id)}`).catch(() => null)))
+    const summary = ps.find(item => item.id === preferred) ?? ps[0]
+    const active = summary ? await api<Project>(projectUrl(summary.id)) : null
+    const linked = await readLinkedAssets(active, a.items)
     latest.current = active
     if (active) localStorage.setItem('studio-project', active.id); else localStorage.removeItem('studio-project')
-    setProjects(ps); setProject(active); dirtyRef.current = false; setDirty(false); setAssets(a.items); setLinkedAssets(linked.filter((item): item is Asset => item !== null)); setFirstPage(a); setJobs(j); loaded.current = true
+    setProjects(ps); setProject(active); dirtyRef.current = false; setDirty(false); setAssets(a.items); setLinkedAssets(linked); setFirstPage(a); setJobs(j); loaded.current = true
   }, [])
   const connect = useCallback(async (secret: string) => {
     setConnecting(true); setError('')
@@ -155,12 +165,12 @@ export default function App() {
     if (!snapshot || !dirtyRef.current) return
     saveInFlight.current = true
     try {
-      const saved = await api<Project>(`/api/projects/${encodeURIComponent(snapshot.id)}`, { method: 'PUT', body: JSON.stringify(snapshot) })
+      const saved = await api<Project>(projectUrl(snapshot.id), { method: 'PUT', body: JSON.stringify(snapshot) })
       const current = latest.current
       if (current?.id === saved.id) {
         const revised = current.revision === saved.revision ? current : { ...current, revision: saved.revision }
         latest.current = revised
-        setProjects(old => old.map(item => item.id === saved.id ? revised : item))
+        setProjects(old => old.map(item => item.id === saved.id && item.name !== saved.name ? { id: saved.id, name: saved.name } : item))
         if (current === snapshot) { dirtyRef.current = false; setDirty(false); setSaveState('saved') }
         else setSaveState('saving')
         if (revised !== current) setProject(revised)
@@ -178,23 +188,47 @@ export default function App() {
     return () => window.clearTimeout(saveTimer.current)
   }, [project, connected, dirty, saveLatest])
 
+  const activate = useCallback((next: Project, linked: Asset[] = []) => {
+    latest.current = next; localStorage.setItem('studio-project', next.id)
+    setProject(next); setLinkedAssets(linked); setMode('edit'); setSaveState('saved'); setProjectMenu(false)
+  }, [])
+  const addToProjectMenu = useCallback(({ id, name }: ProjectSummary) => setProjects(old => [{ id, name }, ...old]), [])
   const create = useCallback(async () => {
-    const p = emptyProject()
+    if (dirtyRef.current || saveInFlight.current) { notify('当前工程尚未保存，请稍后新建'); return }
+    const generation = ++projectGeneration.current
+    const previous = latest.current
     try {
-      const saved = await api<Project>(`/api/projects/${p.id}`, { method: 'PUT', body: JSON.stringify(p) })
-      loaded.current = true; latest.current = saved; dirtyRef.current = false; localStorage.setItem('studio-project', saved.id); setProjects(old => [saved, ...old.filter(item => item.id !== saved.id)]); setProject(saved); setDirty(false); setMode('edit'); setSaveState('saved'); setProjectMenu(false)
+      const saved = await post<Project>('/api/projects', emptyProject())
+      addToProjectMenu(saved)
+      if (generation === projectGeneration.current && latest.current === previous) activate(saved)
     } catch (e) { notify(e instanceof Error ? e.message : '无法创建工程') }
-  }, [notify])
-  const openProject = useCallback((id: string) => {
+  }, [activate, addToProjectMenu, notify])
+  const openProject = useCallback(async (id: string) => {
     if (dirtyRef.current || saveInFlight.current) { notify('当前工程尚未保存，请稍后切换'); return }
-    const next = projects.find(item => item.id === id)
-    if (!next) return
-    const generation = ++linkedGeneration.current
-    latest.current = next; dirtyRef.current = false; localStorage.setItem('studio-project', next.id); setDirty(false); setProject(next); setSaveState('saved'); setMode('edit'); setProjectMenu(false)
-    const ids = [...new Set(next.tracks.flatMap(track => track.clips.flatMap(clip => clip.assetId ? [clip.assetId] : [])))].filter(assetId => !assets.some(asset => asset.id === assetId))
-    void Promise.all(ids.map(assetId => api<Asset>(`/api/assets/${encodeURIComponent(assetId)}`).catch(() => null)))
-      .then(rows => { if (generation === linkedGeneration.current) setLinkedAssets(rows.filter((item): item is Asset => item !== null)) })
-  }, [assets, notify, projects])
+    const generation = ++projectGeneration.current
+    const previous = latest.current
+    try {
+      const next = await api<Project>(projectUrl(id))
+      const linked = await readLinkedAssets(next, assets)
+      if (generation !== projectGeneration.current) return
+      if (latest.current !== previous) { notify('当前工程已修改，请重新选择要打开的工程'); return }
+      setProjects(old => old.map(item => item.id === next.id ? { id: next.id, name: next.name } : item))
+      activate(next, linked)
+    } catch (e) {
+      if (generation === projectGeneration.current) notify(e instanceof Error ? e.message : '无法打开工程')
+    }
+  }, [activate, assets, notify])
+  const duplicateProject = useCallback(async () => {
+    const source = latest.current
+    if (!source || duplicating.current) return
+    if (dirtyRef.current || saveInFlight.current) { notify('当前工程尚未保存，请稍后复制'); return }
+    duplicating.current = true; setCopyPending(true)
+    try {
+      const copy = await post<Project>(`${projectUrl(source.id)}/duplicate`, { revision: source.revision })
+      addToProjectMenu(copy); notify('已复制工程，可从工程菜单打开副本')
+    } catch (e) { notify(e instanceof Error ? e.message : '无法复制工程') }
+    finally { duplicating.current = false; setCopyPending(false) }
+  }, [addToProjectMenu, notify])
   const importFiles = useCallback(async (files: FileList | File[]) => {
     for (const file of Array.from(files)) {
       const body = new FormData(); body.append('file', file, file.name)
@@ -251,7 +285,8 @@ export default function App() {
       </div>
     </header>
     {projectMenu && <div className="project-menu" role="menu" aria-label="切换工程">
-      {projects.map(item => <button key={item.id} role="menuitem" aria-current={item.id === project?.id ? 'page' : undefined} onClick={() => openProject(item.id)}>{item.name}</button>)}
+      {projects.map(item => <button key={item.id} role="menuitem" aria-current={item.id === project?.id ? 'page' : undefined} onClick={() => void openProject(item.id)}>{item.name}</button>)}
+      {project && <button role="menuitem" disabled={copyPending} onClick={() => void duplicateProject()}><Copy/>{copyPending ? '正在复制…' : '复制当前工程'}</button>}
       <button role="menuitem" onClick={() => void create()}><Plus/>新建工程</button>
     </div>}
     <div className="workspace">

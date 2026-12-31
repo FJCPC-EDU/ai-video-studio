@@ -12,6 +12,8 @@ assets 定义 pub fn get(app:&App,id:&str)->Result<Asset>、pub fn path(app:&App
 
 Rust pub async fn studio::serve(listener:tokio::net::TcpListener,dir:PathBuf,web:PathBuf,tools:PathBuf,token:String)->studio::Result<()>，tools 为含 ffmpeg/ffprobe 的目录。桌面打开 http://127.0.0.1:随机端口/#token=... ，前端用 POST /api/session Bearer 换 cookie；Docker 无 token 页显示连接表单。GET /health 未鉴权。根目录 npm run build 生成 dist/。根目录 cargo build --release 产生 studio 二进制。环境变量 STUDIO_DATA, STUDIO_WEB, STUDIO_TOOLS, STUDIO_BIND, STUDIO_TOKEN。GET /api/projects 返回 Project[]，PUT /api/projects/{id} body Project 返回带新 revision 的 Project，首次 revision=0。
 
+GET /api/project-summaries 返回按更新时间倒序排列的 {id,name}[]，GET /api/projects/{id} 返回单个工程。POST /api/projects/{id}/duplicate 接收源工程的 {revision}，返回新 ID、修订号为 0 的副本。源工程版本已变时返回 409。副本保留轨道和素材引用，与原工程共享素材文件。
+
 ## SRT 字幕交换
 
 剪辑页的文字面板支持 UTF-8 SRT 文件。导入按文件时间新建独立字幕轨道，整批校验通过后一次提交，可整体撤销。导出按开始时间合并所有可见字幕轨道，保留毫秒和多行文字。文件在本地处理，工程沿用现有字幕片段结构。
