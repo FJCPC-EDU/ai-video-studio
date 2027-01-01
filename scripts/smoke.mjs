@@ -112,8 +112,8 @@ async function projectSwitcher() {
     await page.goto(`${base}/#token=${encodeURIComponent(token)}`)
     await loaded
     await page.locator('.project-name').click()
-    await page.getByRole('menuitem', { name: '剪辑恢复检查' }).click()
-    await page.getByRole('button', { name: '剪辑恢复检查' }).waitFor()
+    await page.getByRole('dialog', { name: '切换工程' }).getByRole('button', { name: '剪辑恢复检查' }).click()
+    await page.locator('.project-name[aria-expanded=false]').filter({ hasText: '剪辑恢复检查' }).waitFor()
     await page.getByRole('button', { name: '素材库', exact: true }).first().click()
     await page.getByLabel('素材类型').selectOption('audio')
     await page.getByText('没有匹配的素材').waitFor()
@@ -191,27 +191,176 @@ async function projectCopy() {
     const page = await browser.newPage()
     await page.goto(base + '/#token=' + encodeURIComponent(token))
     await page.locator('.project-name').click()
-    await page.getByRole('menuitem', { name: source.name, exact: true }).click()
-    await page.getByRole('button', { name: source.name, exact: true }).waitFor()
+    await page.getByRole('dialog', { name: '切换工程' }).getByRole('button', { name: source.name, exact: true }).click()
+    await page.locator('.project-name[aria-expanded=false]').filter({ hasText: source.name }).waitFor()
     await page.locator('.project-name').click()
     const created = page.waitForResponse(response => new URL(response.url()).pathname === copyPath && response.ok())
-    await page.getByRole('menuitem', { name: '复制当前工程' }).click()
+    await page.getByRole('dialog', { name: '切换工程' }).getByRole('button', { name: '复制当前工程' }).click()
     const copy = await (await created).json()
     assert.notEqual(copy.id, source.id)
     assert.deepEqual(copy, { ...source, id: copy.id, name: source.name + ' 副本', revision: 0 })
-    await page.getByRole('button', { name: source.name, exact: true }).waitFor()
+    await page.locator('.project-name').filter({ hasText: source.name }).waitFor()
     assert.deepEqual((await get('/project-summaries')).find(item => item.id === copy.id), { id: copy.id, name: copy.name })
 
     const changed = { ...copy, name: '副本已独立编辑', tracks: [{ ...copy.tracks[0], clips: [] }] }
     await save('PUT', '/projects/' + copy.id, changed)
     const opened = page.waitForResponse(response => new URL(response.url()).pathname === '/api/projects/' + copy.id && response.ok())
-    await page.getByRole('menuitem', { name: copy.name, exact: true }).click()
+    await page.getByRole('dialog', { name: '切换工程' }).getByRole('button', { name: copy.name, exact: true }).click()
     await opened
-    await page.getByRole('button', { name: changed.name, exact: true }).waitFor()
+    await page.locator('.project-name[aria-expanded=false]').filter({ hasText: changed.name }).waitFor()
     assert.deepEqual(await get('/projects/' + source.id), source)
     // Keep the original media reference in the copy for the restart check.
     await save('PUT', '/projects/' + copy.id, { ...copy, revision: 1 })
   } finally { await browser.close() }
+}
+
+async function projectMenu() {
+  const source = (await get('/projects'))[0]
+  const names = ['回归工程 10', '回归工程 2', 'Alpha', '同名工程', '同名工程', '长'.repeat(120),
+    ...Array.from({ length: 40 }, (_, index) => '列表检查 ' + index)]
+  const fixtures = []
+  const browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || undefined })
+  const errors = []
+  let releaseSave
+  try {
+    for (const name of names) fixtures.push(await save('POST', '/projects', { ...source, id: randomUUID(), name,
+      tracks: [{ ...source.tracks[0], id: randomUUID(), clips: [] }] }))
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } })
+    page.on('pageerror', error => errors.push(error.message))
+    const reads = [], scripts = []
+    page.on('request', request => {
+      const path = new URL(request.url()).pathname
+      if (request.method() === 'GET' && /^\/api\/projects\//.test(path)) reads.push(path)
+      if (request.resourceType() === 'script') scripts.push(path)
+    })
+    await page.goto(base + '/#token=' + encodeURIComponent(token))
+    const trigger = page.locator('.project-name')
+    await trigger.waitFor()
+    assert.equal(reads.length, 1, 'startup reads only the active timeline')
+    assert.ok(!scripts.some(path => /\/(Generate|Settings|Assistant)-/.test(path)), 'AI panels are deferred')
+    await trigger.click()
+    const menu = page.getByRole('dialog', { name: '切换工程' })
+    const search = menu.getByLabel('搜索工程')
+    const list = menu.getByRole('group', { name: '工程列表' })
+    assert.ok(await search.evaluate(element => element === document.activeElement))
+    assert.equal(await list.locator('[aria-current=page]').count(), 1)
+    assert.ok(await list.evaluate(element => element.scrollHeight > element.clientHeight))
+    await list.evaluate(element => { element.scrollTop = element.scrollHeight })
+    assert.ok(await menu.getByRole('button', { name: '新建工程', exact: true }).evaluate(element => element.getBoundingClientRect().bottom <= innerHeight))
+    await menu.getByLabel('工程排序').selectOption('name')
+    assert.equal(await list.evaluate(element => element.scrollTop), 0)
+    await search.fill('  aLPHa  ')
+    assert.deepEqual(await list.getByRole('button').allTextContents(), ['Alpha'])
+    await search.fill('回归工程')
+    await menu.getByLabel('工程排序').selectOption('name')
+    assert.deepEqual(await list.getByRole('button').allTextContents(), ['回归工程 2', '回归工程 10'])
+    await search.fill('同名工程')
+    assert.equal(await list.getByRole('button').count(), 2, 'duplicate names remain separate')
+    await search.fill('没有这个工程')
+    await menu.getByText('没有匹配的工程', { exact: true }).waitFor()
+    await menu.getByRole('button', { name: '清空工程搜索' }).click()
+    assert.equal(await search.inputValue(), '')
+    assert.ok(await search.evaluate(element => element === document.activeElement))
+    assert.equal(reads.length, 1, 'search and sorting never fetch timelines')
+    await search.dispatchEvent('keydown', { key: 'Escape', isComposing: true })
+    assert.equal(await menu.count(), 1, 'IME candidate cancellation keeps the panel open')
+    await search.press('Escape')
+    assert.equal(await menu.count(), 0)
+    assert.ok(await trigger.evaluate(element => element === document.activeElement))
+    await trigger.press('Enter')
+    await menu.getByRole('button', { name: '新建工程', exact: true }).focus()
+    await page.keyboard.press('Tab')
+    assert.equal(await menu.count(), 0, 'Tab outside closes the panel')
+    await trigger.click()
+    await page.getByRole('button', { name: '切换主题', exact: true }).click()
+    assert.equal(await menu.count(), 0, 'outside click closes the panel')
+    for (const width of [360, 390, 768]) {
+      await page.setViewportSize({ width, height: 844 })
+      await trigger.click()
+      const box = await menu.boundingBox()
+      assert.ok(box.x >= 0 && box.x + box.width <= width && box.y + box.height <= 844, 'menu fits narrow viewport')
+      assert.ok(await menu.getByRole('button', { name: '新建工程', exact: true }).evaluate(element => element.getBoundingClientRect().bottom <= innerHeight))
+      await menu.getByLabel('搜索工程').press('Escape')
+    }
+    await page.setViewportSize({ width: 1280, height: 800 })
+    await trigger.click()
+    await search.fill('回归工程 10')
+    const target = fixtures[0]
+    const path = '/api/projects/' + target.id
+    await page.route('**' + path, route => route.fulfill({ status: 500, json: { error: 'fixture open failure' } }))
+    const previous = await trigger.textContent()
+    await list.getByRole('button', { name: target.name, exact: true }).click()
+    await page.getByText('fixture open failure', { exact: true }).waitFor()
+    assert.equal(await trigger.textContent(), previous)
+    assert.equal(await search.inputValue(), target.name, 'failed switch keeps the query')
+    await page.unroute('**' + path)
+    await list.getByRole('button', { name: target.name, exact: true }).click()
+    await page.locator('.project-name[aria-expanded=false]').filter({ hasText: target.name }).waitFor()
+    assert.equal(await menu.count(), 0)
+
+    const held = page.waitForRequest(request => new URL(request.url()).pathname === path && request.method() === 'PUT')
+    const released = Promise.withResolvers()
+    releaseSave = released.resolve
+    await page.route('**' + path, async route => {
+      if (route.request().method() === 'PUT') await released.promise
+      await route.continue()
+    })
+    await page.getByRole('button', { name: '文字', exact: true }).click()
+    await page.getByLabel('字幕内容', { exact: true }).fill('保存保护回归')
+    await page.getByRole('button', { name: '在播放头添加字幕', exact: true }).click()
+    await held
+    const readsBefore = reads.length
+    await trigger.click()
+    await search.fill('回归工程 2')
+    await list.getByRole('button', { name: '回归工程 2', exact: true }).click()
+    await page.getByText('当前工程尚未保存，请稍后切换', { exact: true }).waitFor()
+    assert.equal(reads.length, readsBefore, 'unsaved changes block the next timeline request')
+    assert.equal(await trigger.textContent(), target.name)
+    await menu.getByRole('button', { name: '复制当前工程', exact: true }).click()
+    await page.getByText('当前工程尚未保存，请稍后复制', { exact: true }).waitFor()
+    await menu.getByRole('button', { name: '新建工程', exact: true }).click()
+    await page.getByText('当前工程尚未保存，请稍后新建', { exact: true }).waitFor()
+    const saved = page.waitForResponse(response => new URL(response.url()).pathname === path && response.request().method() === 'PUT' && response.ok())
+    releaseSave()
+    await saved
+    await search.fill('')
+    await menu.getByLabel('工程排序').selectOption('recent')
+    assert.equal(await list.getByRole('button').first().textContent(), target.name, 'saved project moves to the top')
+    await search.press('Escape')
+    await page.reload()
+    await trigger.click()
+    assert.equal(await list.getByRole('button').first().textContent(), target.name, 'recent order survives reload')
+    await search.press('Escape')
+
+    await page.getByRole('button', { name: 'AI 创作', exact: true }).click()
+    await page.locator('.ai-generate').waitFor()
+    await page.getByRole('button', { name: '模型与渠道设置', exact: true }).click()
+    await page.getByLabel('选择渠道', { exact: true }).waitFor()
+    await page.getByRole('button', { name: '关闭设置', exact: true }).click()
+    await page.getByRole('button', { name: 'AI 助手', exact: true }).click()
+    await page.getByLabel('消息', { exact: true }).waitFor()
+    for (const name of ['Generate', 'Settings', 'Assistant']) assert.ok(scripts.some(path => path.includes('/' + name + '-')))
+    assert.deepEqual(errors, [])
+    await page.getByRole('button', { name: '关闭助手', exact: true }).click()
+    await trigger.click()
+    await search.fill('没有这个工程')
+    const created = page.waitForResponse(response => new URL(response.url()).pathname === '/api/projects' && response.request().method() === 'POST' && response.ok())
+    await menu.getByRole('button', { name: '新建工程', exact: true }).click()
+    fixtures.push(await (await created).json())
+    await page.locator('.project-name[aria-expanded=false]').filter({ hasText: '未命名工程' }).waitFor()
+    const offline = await browser.newPage()
+    await offline.route('**/assets/Generate-*.js', route => route.abort())
+    await offline.goto(base + '/#token=' + encodeURIComponent(token))
+    await offline.getByRole('button', { name: 'AI 创作', exact: true }).click()
+    await offline.getByRole('alert').filter({ hasText: '界面加载失败' }).waitFor()
+    await offline.getByRole('button', { name: '剪辑台', exact: true }).click()
+    await offline.getByRole('region', { name: '时间线', exact: true }).waitFor()
+    console.log('工程菜单：搜索、自然排序、重复名称、焦点、长列表、窄屏、切换失败、保存保护与按需加载通过')
+  } finally {
+    releaseSave?.()
+    await browser.close()
+    for (const project of fixtures) await request('/projects/' + project.id, { method: 'DELETE' })
+  }
 }
 
 async function recoverAndExport(dir) {
@@ -257,5 +406,6 @@ try {
     await importAndSave(dir)
     await projectSwitcher()
     await projectCopy()
+    await projectMenu()
   }
 } finally { await rm(dir, { recursive: true, force: true }) }
