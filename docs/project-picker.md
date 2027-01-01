@@ -54,4 +54,6 @@ Linux 默认使用 Playwright Chromium，需要先运行 npx playwright-core ins
 - SQLite 测试确认旧表可增加索引、重复初始化无副作用、同毫秒保存时顺序稳定，查询计划使用 projects_updated 且不产生临时排序树。
 - GitHub 的 Node 24 与 Linux/Windows/macOS 检查结果见 [PR #4](https://github.com/FJCPC-EDU/ai-video-studio/pull/4/checks)。
 
+macos-latest 的 ARM 托管运行器曾因容量不足未能接取任务，重跑后仍排队。CI 的 macOS 检查固定为 macos-15-intel，保持相同依赖安装、前端构建与桌面 cargo check 命令；本轮 macOS 编译验证覆盖 Intel，未覆盖 Apple Silicon。
+
 本轮未验证真实付费模型调用、桌面安装包和签名。Rust 仍有一处原有的未使用赋值警告，前端测试在本地 Node 26 下仍提示未声明 package type；均不影响本轮构建和回归结果。
