@@ -36,7 +36,8 @@ pub fn init(db:&Connection)->Result<()> {
         id TEXT PRIMARY KEY,name TEXT NOT NULL,revision INTEGER NOT NULL,updated_at INTEGER NOT NULL,data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS project_assets(project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
         asset_id TEXT NOT NULL,PRIMARY KEY(project_id,asset_id));
-        CREATE INDEX IF NOT EXISTS project_assets_asset ON project_assets(asset_id);")?;
+        CREATE INDEX IF NOT EXISTS project_assets_asset ON project_assets(asset_id);
+        CREATE INDEX IF NOT EXISTS projects_updated ON projects(updated_at);")?;
     Ok(())
 }
 pub fn routes()->Router<App> {
@@ -175,6 +176,23 @@ async fn remove(State(app):State<App>,Path(pid):Path<String>)->Result<Json<bool>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summary_order_uses_index_and_preserves_timestamp_ties() {
+        let db=Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE projects(id TEXT PRIMARY KEY,name TEXT NOT NULL,revision INTEGER NOT NULL,updated_at INTEGER NOT NULL,data TEXT NOT NULL);
+            INSERT INTO projects VALUES('a','先保存',0,100,'{}'),('b','同毫秒后保存',0,100,'{}'),('c','更早保存',0,50,'{}');").unwrap();
+        init(&db).unwrap();
+        init(&db).unwrap();
+        let sql="SELECT id,name FROM projects ORDER BY updated_at DESC, rowid DESC";
+        let rows=db.prepare(sql).unwrap().query_map([],|r|r.get::<_,String>(0)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(rows,vec!["b","a","c"]);
+        let plan=db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap().query_map([],|r|r.get::<_,String>(3)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap().join(" ");
+        assert!(plan.contains("projects_updated"),"{plan}");
+        assert!(!plan.contains("TEMP B-TREE"),"{plan}");
+    }
 
     #[test]
     fn project_rejects_wrong_media_type_and_source_overrun() {

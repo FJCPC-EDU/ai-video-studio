@@ -1,16 +1,27 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowDownToLine, Check, ChevronDown, CircleAlert, Copy, FolderOpen, LoaderCircle, Moon, Plus, Settings2, Sparkles, Sun, Upload, X } from 'lucide-react'
+import { Component, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
+import { ArrowDownToLine, Check, ChevronDown, CircleAlert, FolderOpen, LoaderCircle, Moon, Plus, Settings2, Sparkles, Sun, Upload, X } from 'lucide-react'
 import Editor from './editor/Editor'
-import Generate from './ai/Generate'
-import Settings from './ai/Settings'
-import Assistant from './assistant/Assistant'
+import ProjectMenu from './ProjectMenu'
+import type { ProjectSummary } from './ProjectMenu'
 import { api, post, mediaUrl } from './api'
 import type { Asset, Job, Project } from './model'
 import './style.css'
 
 type Mode = 'edit' | 'library' | 'create'
 type SaveState = 'saved' | 'saving' | 'error'
-type ProjectSummary = Pick<Project, 'id' | 'name'>
+const Generate = lazy(() => import('./ai/Generate'))
+const Settings = lazy(() => import('./ai/Settings'))
+const Assistant = lazy(() => import('./assistant/Assistant'))
+const loadingPanel = <p role="status">正在加载…</p>
+class LazyPanel extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false }
+  static getDerivedStateFromError() { return { failed: true } }
+  render() {
+    return this.state.failed ? <p role="alert">界面加载失败，请检查连接并重新载入工作室。可关闭面板或返回剪辑台继续编辑。</p>
+      : <Suspense fallback={loadingPanel}>{this.props.children}</Suspense>
+  }
+}
 type Page<T> = { items: T[]; total: number }
 const defaults = { q: '', kind: '', sort: 'newest' }
 const pageSize = 48
@@ -38,6 +49,8 @@ export default function App() {
   const [project, setProject] = useState<Project | null>(null)
   const [projects, setProjects] = useState<ProjectSummary[]>([])
   const [projectMenu, setProjectMenu] = useState(false)
+  const projectTrigger = useRef<HTMLButtonElement>(null)
+  const closeProjectMenu = useCallback(() => setProjectMenu(false), [])
   const latest = useRef<Project | null>(null)
   const projectGeneration = useRef(0)
   const duplicating = useRef(false)
@@ -170,7 +183,7 @@ export default function App() {
       if (current?.id === saved.id) {
         const revised = current.revision === saved.revision ? current : { ...current, revision: saved.revision }
         latest.current = revised
-        setProjects(old => old.map(item => item.id === saved.id && item.name !== saved.name ? { id: saved.id, name: saved.name } : item))
+        setProjects(old => [{ id: saved.id, name: saved.name }, ...old.filter(item => item.id !== saved.id)])
         if (current === snapshot) { dirtyRef.current = false; setDirty(false); setSaveState('saved') }
         else setSaveState('saving')
         if (revised !== current) setProject(revised)
@@ -277,18 +290,16 @@ export default function App() {
         <button aria-pressed={mode === 'library'} onClick={() => setMode('library')}>素材库</button>
         <button aria-pressed={mode === 'create'} onClick={() => setMode('create')}>AI 创作</button>
       </nav>
-      <div className="top-actions"><button className="project-name" aria-expanded={projectMenu} onClick={() => setProjectMenu(open => !open)}><FolderOpen/>{project?.name ?? '未选择工程'}<ChevronDown/></button>
+      <div className="top-actions"><div className="project-picker"><button ref={projectTrigger} className="project-name" aria-haspopup="dialog" aria-controls={projectMenu ? 'project-menu' : undefined} aria-expanded={projectMenu} onClick={() => setProjectMenu(open => !open)}><FolderOpen/><span>{project?.name ?? '未选择工程'}</span><ChevronDown/></button>
+        {projectMenu && <ProjectMenu projects={projects} currentId={project?.id} copyPending={copyPending} trigger={projectTrigger}
+          onOpen={id => void openProject(id)} onCreate={() => void create()} onDuplicate={() => void duplicateProject()} onClose={closeProjectMenu}/>}
+      </div>
         <button className="icon" title="切换主题" aria-label="切换主题" onClick={() => setTheme(t => t === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? <Sun/> : <Moon/>}</button>
         <button className="icon" title="模型与渠道设置" aria-label="模型与渠道设置" onClick={() => setSettingsOpen(true)}><Settings2/></button>
         <button className="btn" onClick={() => setAssistantOpen(v => !v)}><Sparkles/>AI 助手</button>
         <button className="btn primary" disabled={!project} onClick={() => setExportOpen(true)}><ArrowDownToLine/>导出</button>
       </div>
     </header>
-    {projectMenu && <div className="project-menu" role="menu" aria-label="切换工程">
-      {projects.map(item => <button key={item.id} role="menuitem" aria-current={item.id === project?.id ? 'page' : undefined} onClick={() => void openProject(item.id)}>{item.name}</button>)}
-      {project && <button role="menuitem" disabled={copyPending} onClick={() => void duplicateProject()}><Copy/>{copyPending ? '正在复制…' : '复制当前工程'}</button>}
-      <button role="menuitem" onClick={() => void create()}><Plus/>新建工程</button>
-    </div>}
     <div className="workspace">
       {mode === 'edit' && project && <Editor project={project} assets={editorAssets} onChange={edit} onImport={() => input.current?.click()}
         onLibrary={() => setMode('library')} notify={notify} onSelect={id => void selectAsset(editorAssets.find(a => a.id === id) ?? null)}/>} 
@@ -318,7 +329,7 @@ export default function App() {
         </button>)}</div>}
         {!failed && offset + pageSize < library.total && <button className="btn" disabled={loading} onClick={() => setOffset(n => n + pageSize)}>加载更多</button>}
       </section>}
-      {mode === 'create' && <section className="create-page"><Generate assets={editorAssets} selected={selected} project={project} jobs={jobs} refresh={() => void refresh()} notify={notify} onAdd={a => { setSelected(a); setMode('edit') }} onClose={() => setMode('edit')}/></section>}
+      {mode === 'create' && <section className="create-page"><LazyPanel><Generate assets={editorAssets} selected={selected} project={project} jobs={jobs} refresh={() => void refresh()} notify={notify} onAdd={a => { setSelected(a); setMode('edit') }} onClose={() => setMode('edit')}/></LazyPanel></section>}
     </div>
     <footer className="statusbar"><span>{saveState === 'saving' ? <><LoaderCircle className="spin"/>正在保存</> : saveState === 'error' ? <><CircleAlert/>保存失败</> : <><Check/>已保存</>}</span>
       <span>{project ? `${project.width} × ${project.height} · ${project.fps} fps` : '空工作区'}</span>
@@ -328,8 +339,8 @@ export default function App() {
     <input ref={input} hidden type="file" multiple accept="image/*,video/*,audio/*" onChange={e => { if (e.target.files?.length) void importFiles(e.target.files); e.target.value = '' }}/>
     {error && <div className="toast" role="status"><CircleAlert/>{error}<button aria-label="关闭通知" onClick={() => setError('')}><X/></button></div>}
     {selected && mode === 'library' && <aside className="detail-drawer"><button className="icon" aria-label="关闭素材详情" onClick={() => setSelected(null)}><X/></button><h2>{selected.name}</h2><p>{selected.kind} · {selected.codec}</p><p>{selected.width} × {selected.height} · {selected.size.toLocaleString()} bytes</p>{selected.thumb && <img src={mediaUrl(selected, 'thumb')} alt={selected.name}/>}</aside>}
-    {assistantOpen && <aside className="right-drawer"><header><b>AI 助手</b><button className="icon" aria-label="关闭助手" onClick={() => setAssistantOpen(false)}><X/></button></header><Assistant assets={editorAssets} selected={selected} project={project} jobs={jobs} refresh={() => void refresh()} notify={notify} onAdd={a => { setSelected(a); setAssistantOpen(false); setMode('edit') }} onClose={() => setAssistantOpen(false)}/></aside>}
-    {settingsOpen && <div className="modal-backdrop" onMouseDown={e => { if (e.target === e.currentTarget) setSettingsOpen(false) }}><section className="settings-modal"><header><b>设置</b><button className="icon" aria-label="关闭设置" onClick={() => setSettingsOpen(false)}><X/></button></header><Settings assets={assets} selected={selected} project={project} jobs={jobs} refresh={() => void refresh()} notify={notify} onAdd={a => { setSelected(a); setSettingsOpen(false) }} onClose={() => setSettingsOpen(false)}/></section></div>}
+    {assistantOpen && <aside className="right-drawer"><header><b>AI 助手</b><button className="icon" aria-label="关闭助手" onClick={() => setAssistantOpen(false)}><X/></button></header><LazyPanel><Assistant assets={editorAssets} selected={selected} project={project} jobs={jobs} refresh={() => void refresh()} notify={notify} onAdd={a => { setSelected(a); setAssistantOpen(false); setMode('edit') }} onClose={() => setAssistantOpen(false)}/></LazyPanel></aside>}
+    {settingsOpen && <div className="modal-backdrop" onMouseDown={e => { if (e.target === e.currentTarget) setSettingsOpen(false) }}><section className="settings-modal"><header><b>设置</b><button className="icon" aria-label="关闭设置" onClick={() => setSettingsOpen(false)}><X/></button></header><LazyPanel><Settings assets={assets} selected={selected} project={project} jobs={jobs} refresh={() => void refresh()} notify={notify} onAdd={a => { setSelected(a); setSettingsOpen(false) }} onClose={() => setSettingsOpen(false)}/></LazyPanel></section></div>}
     {exportOpen && <ExportDialog project={project!} jobs={jobs} close={() => setExportOpen(false)} submit={submitExport} refresh={() => void refresh()} notify={notify}/>}
   </div>
 }
