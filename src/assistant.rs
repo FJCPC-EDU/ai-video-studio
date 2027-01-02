@@ -219,7 +219,6 @@ async fn chat(State(app): State<App>, Json(input): Json<Chat>) -> Result<Respons
             }
         }
         if pending.turn.save(&app).is_err() {
-            pending.turn.status = "streaming".into();
             yield line(json!({"error":"对话记录写入失败，请检查存储空间"}));
         } else {
             yield line(json!({"turn":pending.turn}));
