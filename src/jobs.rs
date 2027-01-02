@@ -22,6 +22,7 @@ pub fn init(db:&Connection)->Result<()> {
         progress REAL,error TEXT,result TEXT,params TEXT NOT NULL,snapshot TEXT,upstream TEXT,partial TEXT,
         parent_id TEXT,cancel_requested INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(status,created_at);
+        CREATE INDEX IF NOT EXISTS jobs_created ON jobs(created_at);
         CREATE TABLE IF NOT EXISTS job_assets(job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,asset_id TEXT NOT NULL,PRIMARY KEY(job_id,asset_id));
         UPDATE jobs SET status='queued',updated_at=unixepoch()*1000 WHERE status='running' AND upstream IS NOT NULL;
         UPDATE jobs SET status='failed',error='应用已重启，任务无法恢复',updated_at=unixepoch()*1000 WHERE status='running' AND upstream IS NULL;")?;
@@ -42,7 +43,7 @@ fn fetch(db:&Connection,uid:&str)->Result<Job>{
         .ok_or_else(||Error::not_found("任务不存在")).and_then(decode)
 }
 async fn list(State(app):State<App>)->Result<Json<Vec<Job>>>{
-    let db=app.db()?; let mut stmt=db.prepare(&format!("SELECT {COLS} FROM jobs ORDER BY created_at DESC LIMIT 500"))?;
+    let db=app.db()?; let mut stmt=db.prepare(&format!("SELECT {COLS} FROM jobs ORDER BY created_at DESC,rowid DESC LIMIT 500"))?;
     let rows=stmt.query_map([],row)?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(Json(rows.into_iter().map(decode).collect::<Result<_>>()?))
 }
@@ -57,7 +58,7 @@ fn input_assets(kind:&str,p:&Value,project:Option<&Project>)->Vec<String>{
     if kind=="export" {if let Some(project)=project {for t in &project.tracks {for c in &t.clips {if let Some(id)=&c.asset_id {ids.push(id.clone());}}}}}
     ids.sort(); ids.dedup(); ids
 }
-pub async fn submit(app:&App,kind:&str,params:Value,request_id:&str)->Result<Job>{
+pub async fn submit(app:&App,kind:&str,mut params:Value,request_id:&str)->Result<Job>{
     if !matches!(kind,"image"|"video"|"process"|"export") || request_id.is_empty() || request_id.len()>128 {
         return Err(Error::bad("任务类型或 requestId 无效"));
     }
@@ -66,6 +67,14 @@ pub async fn submit(app:&App,kind:&str,params:Value,request_id:&str)->Result<Job
         let pid=params["projectId"].as_str().ok_or_else(||Error::bad("导出任务缺少 projectId"))?;
         Some(crate::projects::fetch(&app.db()?,pid)?)
     }else{None};
+    if let Some(project)=&project {
+        if let Some(expected)=params.as_object_mut().and_then(|p|p.remove("expectedRevision")) {
+            let expected=expected.as_i64().filter(|n|*n>=0).ok_or_else(||Error::bad("导出工程修订号无效"))?;
+            if expected!=project.revision {return Err(Error::conflict("工程已在另一窗口更新，请重新打开后再导出"));}
+        }
+        params["projectName"]=json!(project.name);
+        params["projectRevision"]=json!(project.revision);
+    }
     let refs=input_assets(kind,&params,project.as_ref());
     for aid in &refs {assets::get(app,aid)?;}
     let snapshot=project.as_ref().map(serde_json::to_string).transpose()?;
@@ -202,6 +211,49 @@ pub fn start(app:App)->Vec<JoinHandle<()>>{
 mod tests{
     use super::*;
     use rusqlite::Connection;
+
+    #[tokio::test]
+    async fn export_checks_revision_and_records_the_actual_snapshot(){
+        let dir=tempfile::tempdir().unwrap();
+        let app=App::open(dir.path().into(),std::path::PathBuf::new(),"test-token".into()).unwrap();
+        let project=json!({"id":"project","name":"实际工程","revision":2,"width":1920,"height":1080,"fps":30,
+            "tracks":[{"id":"track","name":"视频","kind":"video","locked":false,"muted":false,"hidden":false,"clips":[]}]});
+        app.db().unwrap().execute("INSERT INTO projects VALUES('project','实际工程',2,0,?)",[project.to_string()]).unwrap();
+        for (expected,status) in [(json!(1),axum::http::StatusCode::CONFLICT),(json!(-1),axum::http::StatusCode::BAD_REQUEST),
+            (json!("2"),axum::http::StatusCode::BAD_REQUEST)] {
+            let error=submit(&app,"export",json!({"projectId":"project","expectedRevision":expected}),"invalid").await.unwrap_err();
+            assert_eq!(error.status,status);
+        }
+        assert_eq!(app.db().unwrap().query_row("SELECT COUNT(*) FROM jobs",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        let job=submit(&app,"export",json!({"projectId":"project","expectedRevision":2,"projectName":"错误名称","projectRevision":0}),"valid").await.unwrap();
+        assert_eq!(job.params["projectName"],"实际工程");
+        assert_eq!(job.params["projectRevision"],2);
+        assert!(job.params.get("expectedRevision").is_none());
+        let snapshot:String=app.db().unwrap().query_row("SELECT snapshot FROM jobs WHERE id=?",[&job.id],|r|r.get(0)).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&snapshot).unwrap(),project);
+        let legacy=submit(&app,"export",json!({"projectId":"project"}),"legacy").await.unwrap();
+        assert_eq!(legacy.params["projectRevision"],2);
+    }
+
+    #[test]
+    fn recent_jobs_use_index_and_keep_stable_limit(){
+        let db=Connection::open_in_memory().unwrap();
+        init(&db).unwrap();
+        init(&db).unwrap();
+        for n in 0..510 {
+            db.execute("INSERT INTO jobs(id,request_id,kind,status,params,created_at,updated_at) VALUES(?,? ,'export','succeeded','{}',100,100)",
+                params![format!("job{n}"),format!("request{n}")]).unwrap();
+        }
+        let sql=format!("SELECT {COLS} FROM jobs ORDER BY created_at DESC,rowid DESC LIMIT 500");
+        let rows=db.prepare(&sql).unwrap().query_map([],row).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(rows.len(),500);
+        assert_eq!(rows.first().unwrap().0,"job509");
+        assert_eq!(rows.last().unwrap().0,"job10");
+        let plan=db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap().query_map([],|r|r.get::<_,String>(3)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap().join(" ");
+        assert!(plan.contains("jobs_created"),"{plan}");
+        assert!(!plan.contains("TEMP B-TREE"),"{plan}");
+    }
 
     fn db(status:&str)->Connection{
         let db=Connection::open_in_memory().unwrap();

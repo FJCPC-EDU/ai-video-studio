@@ -1,6 +1,7 @@
 {
   "name": "ai-video-studio",
   "private": true,
+  "type": "module",
   "version": "0.1.0",
   "engines": { "node": ">=24 <25" },
   "scripts": {

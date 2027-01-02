@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 import { chromium } from 'playwright-core'
+import { taskCenter } from './task-center.mjs'
 
 const base = 'http://127.0.0.1:' + (process.env.STUDIO_TEST_PORT || '8787')
 const token = process.env.STUDIO_TOKEN
@@ -395,6 +396,7 @@ async function recoverAndExport(dir) {
   const [r, g, b] = pixel('0.9')
   assert.ok(gap.length === 3 && Math.max(...gap) < 15, 'black timeline gap')
   assert.ok(r > 220 && g < 25 && b < 25, 'red source frames in the exported clip')
+  await taskCenter(base, token, project, job)
 }
 
 const dir = await mkdtemp(join(tmpdir(), 'studio-ci-'))

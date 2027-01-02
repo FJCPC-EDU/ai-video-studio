@@ -12,6 +12,7 @@ jobs:
         with:
           node-version: 24
       - run: npm install --no-package-lock
+      - run: npm test
       - run: npm run build
 
   backend-smoke:
